@@ -1,0 +1,295 @@
+================================================================================
+  异环 (PC Game) 自动钓鱼脚本 — 完整项目计划 & 架构文档 V2
+  目标读者：接手此项目的其他 AI 或开发者
+  更新日期：2026-05-30
+  项目状态：V2 重构完成，代码语法通过，导入正常，headless模式状态机跑通
+           待用户在游戏中配置ROI后实测
+================================================================================
+
+================================================================================
+一、项目概述
+================================================================================
+
+为 PC 端游"异环"编写自动钓鱼脚本。钓鱼机制（已与用户确认）：
+
+    点击钓鱼按钮 → 等按钮边框从灰色变为亮蓝色 → 再次点击按钮进入 QTE
+    → 水平溜槽中 AD 键控制竖线跟踪绿色浮标 → 竖线在浮标上停留足够时间
+    → 鱼自动上钩 → 点击任意位置消除UI → 回到钓鱼按钮界面 → 循环
+
+技术栈：Python 3 + OpenCV + MSS + pydirectinput + tkinter
+
+================================================================================
+二、项目文件结构（25个文件）
+================================================================================
+
+D:\模拟器\项目\脚本\端游异环\
+├── main.py                          # 入口，支持 --headless / --config 参数
+├── requirements.txt                 # mss, opencv-python, numpy, Pillow, pydirectinput
+├── PROJECT_PLAN.txt                 # 本文件
+├── config/
+│   ├── settings.json                # 【用户需修改】ROI坐标、按键映射、阈值
+│   └── templates/                   # （V2不需要模板匹配，目录保留备用）
+├── src/
+│   ├── __init__.py
+│   ├── core/                        # 核心逻辑层
+│   │   ├── __init__.py
+│   │   ├── state_machine.py         # 有限状态机引擎（Event枚举 + 转换表）
+│   │   ├── fishing_bot.py           # 所有状态类的具体实现 + FishingBot编排器
+│   │   └── worker.py                # 后台工作线程（主循环：截图→检测→动作→更新）
+│   ├── detection/                   # 图像识别层
+│   │   ├── __init__.py
+│   │   ├── screen_capture.py        # MSS屏幕捕获封装（全屏/ROI/bbox）
+│   │   ├── button_detector.py       # 【V2新增】HSV颜色检测：按钮边框灰→亮蓝
+│   │   └── slider_tracker.py        # 【V2新增】溜槽追踪：绿色浮标+竖线位置→AD方向
+│   ├── input/                       # 输入模拟层（三级备选链）
+│   │   ├── __init__.py
+│   │   ├── input_provider.py        # 抽象基类 InputProvider + InputFactory工厂
+│   │   ├── directinput_provider.py  # 【首选】pydirectinput (DirectInput API)
+│   │   ├── win32_provider.py        # 【备选】ctypes + user32.SendInput
+│   │   └── pyautogui_provider.py    # 【最后备选】PyAutoGUI
+│   ├── gui/                         # tkinter GUI层
+│   │   ├── __init__.py
+│   │   ├── app.py                   # 主窗口 + 3个Tab页 + 菜单栏 + 周期性刷新
+│   │   ├── control_panel.py         # 控制面板：启停按钮、LED状态灯、实时统计
+│   │   ├── roi_selector.py          # ROI可视化框选工具（截图→拖拽→保存）
+│   │   ├── template_manager.py      # （V2保留但不再加载，不再需要模板匹配）
+│   │   ├── log_viewer.py            # 实时日志查看器（颜色分级、筛选、搜索、导出）
+│   │   └── debug_overlay.py         # 透明调试覆盖层（置顶窗口显示ROI框+状态）
+│   └── utils/                       # 工具层
+│       ├── __init__.py
+│       ├── config_manager.py        # 单例ConfigManager（JSON加载/保存/校验/线程安全）
+│       ├── logger.py                # LogManager（文件轮转+GUI队列双通道）
+│       └── helpers.py               # FPSCounter、roi_to_bbox、Timer等小工具
+└── logs/                            # 运行时日志（自动创建）
+
+================================================================================
+三、状态机设计（核心架构）
+
+11个状态（12个注册，PAUSED不参与流程）：
+
+    IDLE              → 等待用户按 Start
+    CLICK_FISHING     → 点击钓鱼按钮（固定位置ROI中心）
+    WAIT_BLUE         → 监控按钮ROI，HSV检测边框变蓝，超时30s
+    CLICK_ENTER_QTE   → 再次点击按钮，进入溜槽QTE
+    QTE_SLIDER        → 实时溜槽控制循环（核心状态）
+    CLICK_DISMISS     → 鱼上钩后点击任意位置消除UI
+    COOLDOWN          → 两次钓鱼间的冷却期（默认2s）
+    PAUSED            → 用户暂停，保存前一个状态；Resume时恢复
+    RECOVERING        → 异常恢复：等待retry_delay后重试，超max_failures则停止
+    ERROR_STOP        → 不可恢复错误，需用户介入
+    SHUTDOWN          → 正常关闭
+
+正常流程转换链：
+    IDLE --START--> CLICK_FISHING --CAST_DONE--> WAIT_BLUE --BITE_DETECTED-->
+    CLICK_ENTER_QTE --HOOK_DONE--> QTE_SLIDER --QTE_COMPLETE--> CLICK_DISMISS
+    --COOLDOWN_DONE--> COOLDOWN --COOLDOWN_DONE--> CLICK_FISHING (循环)
+
+异常恢复链：
+    WAIT_BLUE --BITE_TIMEOUT--> RECOVERING --RECOVERY_DONE--> CLICK_FISHING
+    QTE_SLIDER --QTE_TIMEOUT--> RECOVERING
+    RECOVERING --ERROR_UNRECOVERABLE--> ERROR_STOP
+
+统计更新：
+    鱼上钩(slider完成) → QteSliderState 中 stats.caught++ + recovery.reset_failures()
+    失败(slider超时)   → QteSliderState 中 stats.escaped++
+    恢复成功(slider完成) → 自动重置失败计数
+
+================================================================================
+四、检测策略详解
+
+4.1 按钮边框变蓝检测 (button_detector.py)
+    - HSV色彩空间检测
+      1. 截取 fishing_button_area ROI → 转HSV
+      2. 蓝色掩膜：H[100-130], S[80-255], V[80-255]
+      3. 灰色掩膜（参考）：S[0-50], V[80-220]
+      4. 计算 blue_ratio = 蓝色像素/总像素
+      5. 连续 button_blue_confirm_frames 帧超过 ratio_threshold → 判定变蓝
+    - 可调参数：HSV范围、ratio_threshold(默认0.12)、confirm_frames(默认3)
+
+4.2 溜槽追踪 (slider_tracker.py)
+    绿色浮标检测：
+      1. 截取 slider_area ROI → HSV
+      2. 绿色掩膜：H[35-85], S[80-255], V[80-255]
+      3. 形态学开运算去噪 → findContours
+      4. 取最大轮廓(面积>=min_area)的质心 → green_center_x
+
+    竖线检测：
+      1. ROI转灰度 → Canny边缘检测
+      2. 垂直投影（每列边缘像素求和）
+      3. argmax(column_sums) → line_center_x（需超过line_min_edge阈值）
+
+    方向决策：
+      offset = green_center_x - line_center_x
+      |offset| <= DEAD_ZONE → "hold"（不按键）
+      offset > 0  → "d"（浮标在右，按D右移）
+      offset < 0  → "a"（浮标在左，按A左移）
+
+    完成判定（双重策略）：
+      A. 连续在目标上的帧数 >= required_ticks（= slider_on_target_required / detection_interval）
+      B. 绿色像素比骤降（溜槽UI消失）+ 至少完成了一半
+
+4.3 不再需要的检测（V1遗留，已删除）
+    - 帧差法浮漂检测 (float_detector.py)
+    - 多尺度模板匹配QTE检测 (qte_detector.py)
+    - 钓鱼结果模板匹配 (result_detector.py)
+    - 模板图片 (config/templates/key_*.png 等)
+
+================================================================================
+五、QTE_SLIDER 实时控制循环（关键设计）
+
+与其他"做一件事就返回事件"的状态不同，QTE_SLIDER 是一个持续控制循环。
+每 tick（约20 FPS = 0.05s）：
+  1. 截取 slider_area ROI
+  2. slider_tracker.tick(frame) → {direction, green_x, line_x, is_complete, ...}
+  3. 如果 is_complete → 松键，stats.caught++，返回 QTE_COMPLETE
+  4. 如果超时 → 松键，stats.escaped++，返回 QTE_TIMEOUT
+  5. 方向变化处理：
+     - 新方向 != 当前方向 → key_up(旧键)，key_down(新键)
+     - 使用 key_down 而非 press_key（按住不放，不是点按）
+     - "hold" 或无目标 → key_up 松键
+  6. 返回 None（继续循环）
+
+on_exit() 保证松键，防止按键卡住。
+
+================================================================================
+六、输入模拟三级备选链
+
+（与V1相同，无变化）
+    1. DirectInputProvider (pydirectinput) — 首选
+    2. Win32InputProvider (ctypes + SendInput) — 备选
+    3. PyAutoGUIProvider — 最后备选
+
+================================================================================
+七、GUI设计
+
+主窗口：900x700，3个Tab页（V2移除了Templates Tab）
+
+Tab 1 - Control（控制面板）：
+    - 顶部：LED状态灯(灰/绿/黄/红) + 当前状态文字
+    - 中部：▶Start ⏸Pause ⏹Stop ✕Quit 按钮
+    - 底部：Caught/Escaped/Rate/FPS 实时统计
+    - 自动刷新间隔：150ms
+
+Tab 2 - ROI Config（ROI配置）：
+    - Capture Screen 按钮：截全屏显示在画布上
+    - Active ROI 下拉框：Fishing Button / Slider Area
+    - 在画布上拖拽绘制矩形框（不同颜色：绿/橙）
+    - 坐标实时显示，Save ROIs 写入 settings.json
+
+Tab 3 - Log（日志查看）：
+    - 颜色分级：DEBUG灰 INFO白 WARNING黄 ERROR红 CRITICAL亮红
+    - 筛选下拉框：ALL / DEBUG / INFO / WARNING / ERROR / State Changes / Detections / Key Presses
+    - 搜索框 + Auto-scroll切换 + Clear + Export按钮
+
+菜单栏：
+    File: Load Config / Save Config / Exit
+    View: Debug Overlay（透明置顶覆盖层开关）
+    Help: About
+
+================================================================================
+八、配置文件关键参数说明 (config/settings.json)
+
+rois.fishing_button_area → 钓鱼按钮区域 {x,y,width,height} 屏幕坐标
+rois.slider_area         → 溜槽区域（需包含完整的水平溜槽范围）
+
+timing.button_click_delay       = 0.3   # 点击按钮后等待时间
+timing.blue_wait_timeout        = 30.0  # 等待按钮变蓝超时
+timing.slider_timeout           = 10.0  # 溜槽QTE超时
+timing.slider_on_target_required = 1.5  # 竖线在浮标上需停留的秒数
+timing.cooldown_delay           = 2.0   # 两次钓鱼间冷却
+timing.detection_interval       = 0.05  # 检测循环间隔(20 FPS)
+timing.retry_delay              = 3.0   # 异常恢复等待时间
+
+keys.slider_left  = "a"  # 左移按键
+keys.slider_right = "d"  # 右移按键
+
+detection.button_blue_h_low/high       = 100/130  # 蓝色H范围
+detection.button_blue_s_low/high       = 80/255
+detection.button_blue_v_low/high       = 80/255
+detection.button_blue_ratio_threshold  = 0.12     # 蓝像素占比阈值
+detection.button_blue_confirm_frames   = 3        # 确认帧数
+
+detection.slider_green_h_low/high      = 35/85   # 绿色H范围
+detection.slider_green_s_low/high      = 80/255
+detection.slider_green_v_low/high      = 80/255
+detection.slider_green_min_area        = 30      # 浮标最小面积(px)
+detection.slider_dead_zone             = 10      # 死区(px)
+detection.slider_line_min_edge         = 15      # 竖线边缘最小像素和
+detection.slider_canny_low/high        = 50/150  # Canny边缘检测阈值
+detection.slider_complete_green_drop   = 0.6     # 绿色像素骤降比例(确认完成)
+
+bot.max_consecutive_failures  = 5    # 连续失败多少次后停止
+bot.max_retries_per_state     = 3    # 每状态最大重试
+
+================================================================================
+九、用户使用流程
+
+第一步：安装依赖
+    pip install -r requirements.txt
+
+第二步：启动GUI
+    python main.py
+
+第三步：配置ROI区域
+    1. 进入游戏，到达钓鱼点，让钓鱼按钮可见
+    2. 切到脚本GUI → "ROI Config" Tab
+    3. 点击 "Capture Screen"
+    4. 下拉选 "Fishing Button"，在画布上拖拽框选钓鱼按钮区域
+    5. 下拉选 "Slider Area"，框选整个水平溜槽范围
+       （要包含溜槽从左到右的完整范围）
+    6. 点击 "Save ROIs"
+
+第四步：开始自动钓鱼
+    1. 游戏角色站在钓鱼点
+    2. GUI → "Control" Tab → 点击 "▶ Start"
+    3. 观察 Log Tab 确认状态流转正常
+    4. 如需调试：菜单 View → Debug Overlay 开启透明覆盖层
+
+第五步：参数调优
+    - 按钮变蓝检测不准 → 调整 detection.button_blue_* HSV范围或 ratio_threshold
+    - 绿色浮标检测不到 → 调整 detection.slider_green_* HSV范围
+    - 竖线跟不准 → 调整 slider_dead_zone 或 slider_canny_* 边缘检测阈值
+    - 完成判定太早/太晚 → 调整 timing.slider_on_target_required
+
+================================================================================
+十、已知限制和注意事项
+
+1. 按钮检测依赖固定的HSV颜色范围。游戏更新改变按钮颜色时需要调整。
+2. 溜槽追踪假设绿色浮标是画面中唯一/最大的绿色物体。
+   如果溜槽背景中有其他绿色元素，需要更精确的ROI框选。
+3. 竖线检测用Canny+垂直投影，假设竖线是ROI中唯一的垂直边缘。
+   如果溜槽有其他垂直线条（边框等），可能需要调整 slider_canny_* 参数。
+4. 如果pydirectinput被游戏屏蔽，脚本会自动降级到Win32 SendInput。
+5. 脚本只做屏幕读取+输入模拟，不碰游戏内存，理论安全但使用风险自负。
+6. 当前仅支持单个显示器。
+
+================================================================================
+十一、快速参考：关键代码位置
+
+需要修改钓鱼行为逻辑：
+    → src/core/fishing_bot.py （各个 State 的 on_enter() 和 tick() 方法）
+
+需要修改状态机转换规则：
+    → src/core/fishing_bot.py → FishingBot._build_machine() 中的 add_transition 调用
+
+需要修改检测算法：
+    → src/detection/button_detector.py  (按钮蓝色检测)
+    → src/detection/slider_tracker.py   (溜槽追踪)
+
+需要修改输入方式：
+    → src/input/ 目录下的各个 Provider
+
+需要修改GUI布局：
+    → src/gui/app.py (主窗口)
+    → src/gui/ 目录下各个面板
+
+需要修改配置项：
+    → config/settings.json (运行时)
+    → src/utils/config_manager.py (默认值)
+
+调试入口：
+    → python main.py --headless --log-level DEBUG  (无GUI调试模式)
+
+================================================================================
+ END OF DOCUMENT
+================================================================================

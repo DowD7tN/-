@@ -1,0 +1,60 @@
+{
+    "_schema_version": 4,
+    "_comment": "异环 Auto-Fishing Bot V4 - AFK Menu Trick",
+
+    "game_window": {
+        "title_keyword": "异环",
+        "use_window_capture": false
+    },
+
+    "rois": {
+        "fishing_button_area": {
+            "x": 1722, "y": 909, "width": 107, "height": 133,
+            "_comment": "Fishing button region for blue color detection."
+        }
+    },
+
+    "timing": {
+        "cast_delay": 0.5,
+        "blue_wait_timeout": 30.0,
+        "afk_wait_delay": 15.0,
+        "_note_afk": "Seconds to wait after pressing L for auto-catch. Adjust based on fish quality.",
+        "cooldown_delay": 2.0,
+        "detection_interval": 0.05,
+        "retry_delay": 3.0,
+        "button_click_delay": 0.3
+    },
+
+    "keys": {
+        "_note": "Not used in V4 (keys are hardcoded: F=cast/hook, L=afk menu, Esc=dismiss)"
+    },
+
+    "detection": {
+        "_note": "BGR color range for hooked indicator (from MaaNTE FishHooked)",
+        "button_blue_bgr_low": [100, 215, 250],
+        "button_blue_bgr_high": [115, 230, 255],
+        "button_blue_min_pixels": 40,
+        "button_blue_confirm_frames": 3
+    },
+
+    "input": {
+        "method": "auto",
+        "methods": ["postmessage", "win32api", "legacy", "pydirectinput", "pyautogui"]
+    },
+
+    "bot": {
+        "max_consecutive_failures": 5,
+        "max_retries_per_state": 3,
+        "auto_start_on_launch": false
+    },
+
+    "debug": {
+        "enabled": false,
+        "overlay_enabled": false,
+        "save_screenshots": false,
+        "screenshot_dir": "./debug_screenshots",
+        "log_level": "INFO",
+        "log_to_file": true,
+        "log_dir": "./logs"
+    }
+}

@@ -1,0 +1,24 @@
+# 异环 Auto-Fishing Bot Dependencies
+# Install: pip install -r requirements.txt
+
+# Screen capture (fast, cross-platform)
+mss>=9.0.0
+
+# Computer vision (image matching, frame diff, HSV)
+opencv-python>=4.8.0
+
+# Image handling
+numpy>=1.24.0
+Pillow>=10.0.0
+
+# DirectInput simulation (primary input method for games)
+pydirectinput>=1.0.4
+
+# Optional: Arduino serial communication (hardware input method)
+pyserial>=3.5
+
+# Optional: OCR fallback for result detection
+# pytesseract>=0.3.10
+
+# Optional: better keyboard simulation
+# keyboard>=0.13.5
