@@ -43,8 +43,8 @@
         "button_blue_bgr_high": [115, 230, 255],
         "button_blue_min_pixels": 40,
         "button_blue_confirm_frames": 3,
-        "slider_dead_zone": 10,
-        "_note_deadzone": "Dead zone in px at 1280x720 baseline. Auto-scaled by ROI width."
+        "slider_dead_zone": 20,
+        "_note_deadzone": "Dead zone in px at 1280x720 baseline. Auto-scaled by ROI width. Increased for EMA smoothing."
     },
 
     "template": {

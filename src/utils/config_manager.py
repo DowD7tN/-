@@ -184,7 +184,7 @@ class ConfigManager:
                 "button_blue_bgr_high": [115, 230, 255],
                 "button_blue_min_pixels": 40,
                 "button_blue_confirm_frames": 3,
-                "slider_dead_zone": 10,
+                "slider_dead_zone": 20,
             },
             "template": {
                 "template_dir": "./config/templates",

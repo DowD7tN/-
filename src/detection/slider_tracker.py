@@ -1,11 +1,13 @@
 """Slider minigame detector — MaaNTE auto_fish.py template matching port.
 
-Primary method (MaaNTE auto_fish.py):
+Primary method:
   - valid_region_left.png  → template match → green bar LEFT boundary x
   - valid_region_right.png → template match → green bar RIGHT boundary x
   - slider.png             → template match → cursor x
   - Green bar center = (left + right) / 2, with partial-visibility estimation
   - Cursor persistence: miss < 15 frames → reuse last position
+  - EMA smoothing on green_x and cursor_x to reduce jitter
+  - Subpixel refinement via 1D parabola fit on correlation surface
 
 Fallback (when templates unavailable): HSV/BGR color matching.
 """
@@ -19,9 +21,11 @@ from src.utils.logger import LogManager
 
 
 class SliderDetector:
-    """Template-matching slider detector (MaaNTE auto_fish.py method)."""
+    """Template-matching slider detector with smoothing (MaaNTE auto_fish.py method)."""
 
-    MISS_LIMIT = 15
+    MISS_LIMIT = 15            # frames before giving up on cursor
+    GREEN_EMA_ALPHA = 0.4      # smoothing factor for green bar (slower)
+    CURSOR_EMA_ALPHA = 0.5     # smoothing factor for cursor (more responsive)
 
     def __init__(self) -> None:
         self._config = ConfigManager()
@@ -34,7 +38,7 @@ class SliderDetector:
         self._has_tpl = False
         self._load_templates()
 
-        # State
+        # Detection state
         self._green_x: float | None = None
         self._green_left: float | None = None
         self._green_right: float | None = None
@@ -43,6 +47,11 @@ class SliderDetector:
         self._cursor_miss: int = 0
         self._green_px: int = 0
         self._cursor_px: int = 0
+
+        # EMA smoothing state
+        self._green_x_smooth: float | None = None
+        self._cursor_x_smooth: float | None = None
+
         # Partial-visibility tracking (MaaNTE auto_fish.py)
         self._last_bar_width: float = 100.0
         self._last_target: float = 0.0
@@ -99,17 +108,13 @@ class SliderDetector:
         self._cursor_miss = 0
         self._green_px = 0
         self._cursor_px = 0
+        self._green_x_smooth = None
+        self._cursor_x_smooth = None
         self._last_bar_width = 100.0
         self._last_target = 0.0
 
     def tick(self, frame_bgra: np.ndarray) -> dict:
-        """Process one BGRA frame. Returns detection dict.
-
-        Templates are at 1280×720 baseline (MaaNTE). The captured frame is at
-        the game's native resolution. We scale the frame to the baseline width
-        (481px = slider_area width at 1280×720) for template matching, then
-        scale coordinates back.
-        """
+        """Process one BGRA frame. Returns detection dict with smoothed positions."""
         result = {
             "green_x": None, "cursor_x": None, "offset": None,
             "green_px": 0, "cursor_px": 0,
@@ -126,11 +131,9 @@ class SliderDetector:
         scale = BASELINE_W / w if w > 0 else 1.0
 
         if self._has_tpl and abs(scale - 1.0) > 0.02:
-            # Scale frame to baseline for template matching
             baseline_h = int(h * scale)
             bgr_scaled = cv2.resize(bgr, (int(BASELINE_W), baseline_h))
             self._detect_templates(bgr_scaled, result)
-            # Scale coordinates back to actual frame
             if result["green_x"] is not None:
                 result["green_x"] /= scale
             if result["cursor_x"] is not None:
@@ -140,29 +143,74 @@ class SliderDetector:
         else:
             self._detect_color(bgr, result)
 
-        # Offset
+        # ---- EMA smoothing on raw positions ----
+        self._apply_smoothing(result)
+
+        # ---- Offset ----
         if result["green_x"] is not None and result["cursor_x"] is not None:
             result["offset"] = result["cursor_x"] - result["green_x"]
 
         return result
 
+    def _apply_smoothing(self, result: dict) -> None:
+        """Apply exponential moving average to reduce frame-to-frame jitter."""
+        if result["has_green"] and result["green_x"] is not None:
+            if self._green_x_smooth is None:
+                self._green_x_smooth = result["green_x"]
+            else:
+                self._green_x_smooth = (
+                    self.GREEN_EMA_ALPHA * result["green_x"]
+                    + (1.0 - self.GREEN_EMA_ALPHA) * self._green_x_smooth
+                )
+            result["green_x"] = self._green_x_smooth
+            self._green_x = self._green_x_smooth
+
+        if result["has_cursor"] and result["cursor_x"] is not None:
+            if self._cursor_x_smooth is None:
+                self._cursor_x_smooth = result["cursor_x"]
+            else:
+                self._cursor_x_smooth = (
+                    self.CURSOR_EMA_ALPHA * result["cursor_x"]
+                    + (1.0 - self.CURSOR_EMA_ALPHA) * self._cursor_x_smooth
+                )
+            result["cursor_x"] = self._cursor_x_smooth
+            self._cursor_x = self._cursor_x_smooth
+
     # ---- Template matching (MaaNTE auto_fish.py) --------------------------
 
     def _match(self, frame_bgr, template, threshold=0.55):
-        """Match a template within the frame. Returns (found, x_center, confidence)."""
+        """Match template within frame. Returns (found, x_center, confidence).
+
+        Uses subpixel refinement: fits a 1D parabola to the 3 correlation
+        values around the peak to get subpixel precision.
+        """
         fh, fw = frame_bgr.shape[:2]
         th, tw = template.shape[:2]
         if fh < th or fw < tw:
             return (False, None, 0.0)
+
         res = cv2.matchTemplate(frame_bgr, template, cv2.TM_CCOEFF_NORMED)
         _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        if max_val >= threshold:
-            return (True, float(max_loc[0] + tw / 2.0), max_val)
-        return (False, None, max_val)
+
+        if max_val < threshold:
+            return (False, None, max_val)
+
+        # Subpixel refinement: 1D parabola fit in x-direction
+        mx, my = max_loc
+        sub_x = float(mx)
+        if 1 <= mx < fw - tw - 1:
+            left_val = res[my, mx - 1]
+            center_val = res[my, mx]
+            right_val = res[my, mx + 1]
+            denominator = 2.0 * center_val - left_val - right_val
+            if abs(denominator) > 1e-6:
+                sub_x = float(mx) + (left_val - right_val) / (2.0 * denominator)
+
+        return (True, sub_x + tw / 2.0, max_val)
 
     def _detect_templates(self, bgr, result) -> None:
         """MaaNTE auto_fish.py template matching for slider elements."""
-        # Match slider cursor (lower threshold — small template, variable appearance)
+        # Match slider cursor
         m_slider, x_slider, _ = self._match(bgr, self._tpl_slider, 0.50)
 
         if m_slider:
@@ -173,7 +221,6 @@ class SliderDetector:
             result["cursor_x"] = x_slider
             result["cursor_px"] = 1
         else:
-            # Cursor persistence (MaaNTE slider_miss_count)
             self._cursor_miss += 1
             if self._cursor_miss < self.MISS_LIMIT and self._last_cursor_x is not None:
                 self._cursor_x = self._last_cursor_x
@@ -186,7 +233,6 @@ class SliderDetector:
         m_left, x_left, _ = self._match(bgr, self._tpl_left)
         m_right, x_right, _ = self._match(bgr, self._tpl_right)
 
-        # Handle potential template swap: ensure left < right
         if m_left and m_right:
             bar_left = min(x_left, x_right)
             bar_right = max(x_left, x_right)
@@ -230,7 +276,6 @@ class SliderDetector:
         )
         self._green_px = int(cv2.countNonZero(gmask))
         if self._green_px >= 5:
-            # Morph close + largest contour center
             kernel = cv2.getStructuringElement(
                 cv2.MORPH_RECT, (max(2, int(w * 0.015)), max(2, int(h * 0.6)))
             )
