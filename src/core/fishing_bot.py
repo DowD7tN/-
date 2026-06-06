@@ -75,27 +75,18 @@ class CastRodState(FishingState):
         self._input.click(cx, cy)
         time.sleep(0.1)
 
-    def _dismiss_esc(self) -> None:
-        """Press Esc using same key_down+sleep+key_up pattern as F key."""
-        self._input.key_down("esc")
-        time.sleep(0.1)
-        self._input.key_up("esc")
-        time.sleep(0.1)
-
     def _ensure_fish_game(self) -> None:
-        """Clear stuck overlays before casting (click + Esc, same method as F)."""
+        """Clear stuck settlement before casting (click only — Esc exits fishing UI)."""
         max_retries = config.get("timing.ensure_fish_game_retries", 10)
         for attempt in range(max_retries):
             found, conf = self._screen.check_settlement()
             if found:
                 logger.info(
                     f"ensure_fish_game: settlement found (attempt {attempt + 1}), "
-                    f"conf={conf:.2f}, dismissing"
+                    f"conf={conf:.2f}, dismissing via click"
                 )
                 self._dismiss_click()
-                time.sleep(0.4)
-                self._dismiss_esc()
-                time.sleep(0.2)
+                time.sleep(0.5)
                 continue
             return
         logger.warning("ensure_fish_game: max retries, casting anyway")
@@ -498,36 +489,22 @@ class DismissResultState(FishingState):
         self._input.click(cx, cy)
         time.sleep(0.1)
 
-    def _dismiss_esc(self) -> None:
-        """Press Esc using key_down+sleep+key_up (same pattern as working F key)."""
-        self._input.key_down("esc")
-        time.sleep(0.1)
-        self._input.key_up("esc")
-        time.sleep(0.1)
-
-    def _do_dismiss(self) -> None:
-        """One dismiss cycle: click + Esc."""
-        self._dismiss_click()
-        time.sleep(0.5)
-        self._dismiss_esc()
-        time.sleep(0.3)
-
     def on_enter(self) -> None:
         super().on_enter()
         focus_game_window()
         time.sleep(self._dismiss_delay)
 
-        # Always do click+Esc to dismiss result (with or without template)
+        # Click to dismiss result (Esc exits fishing UI, so click only)
         for i in range(self.DISMISS_MAX_RETRIES):
-            self._do_dismiss()
+            self._dismiss_click()
+            time.sleep(0.5)
             if self._screen.has_settlement_template:
                 found, _ = self._screen.check_settlement()
                 if not found:
                     logger.info(f"Dismiss: OK (attempt {i + 1})")
                     break
             else:
-                # No template — just trust the click+Esc and continue
-                logger.info(f"Dismiss: click+Esc ×{i + 1}")
+                logger.info(f"Dismiss: click ×{i + 1}")
                 break
         else:
             logger.warning("Dismiss: max retries, continuing")
@@ -572,13 +549,13 @@ class RecoveringState(FishingState):
         self._failures += 1
         logger.warning(f"Recovering ({self._failures}/{self._max_failures})")
 
-        # Press Esc ×3 to clear any stuck menus/UI (settlement, team menu, etc.)
+        # Click to clear any stuck UI (Esc exits fishing, so click only)
         focus_game_window()
         time.sleep(0.1)
         for i in range(3):
-            self._input.press_key("esc")
-            time.sleep(0.3)
-        logger.info("Recovery: cleared menus (Esc ×3)")
+            self._input.click(960, 540)
+            time.sleep(0.5)
+        logger.info("Recovery: cleared UI (click ×3)")
 
         # Wait retry delay
         logger.info(f"Recovery: waiting {self._retry_delay}s before retry")
