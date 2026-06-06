@@ -137,19 +137,27 @@ def find_game_window() -> int | None:
     global _game_hwnd, _user32
     _init_user32()
 
+    import re
     title_keyword = config.get("game_window.title_keyword", "异环")
+    # MaaNTE interface.json pattern: match UnrealWindow class + title
+    title_regex = re.compile(r"^\s*(异环|NTE)\s*$")
     found_hwnd = ctypes.c_void_p(0)
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def enum_callback(hwnd, _lparam):
         if not _user32.IsWindowVisible(hwnd):
             return True
+        # Filter by window class — must be UnrealWindow (MaaNTE pattern)
+        class_buf = ctypes.create_unicode_buffer(256)
+        _user32.GetClassNameW(hwnd, class_buf, 256)
+        if class_buf.value != "UnrealWindow":
+            return True
         length = _user32.GetWindowTextLengthW(hwnd)
         if length == 0:
             return True
         buf = ctypes.create_unicode_buffer(length + 1)
         _user32.GetWindowTextW(hwnd, buf, length + 1)
-        if title_keyword in (buf.value or ""):
+        if buf.value and title_regex.match(buf.value):
             nonlocal found_hwnd
             found_hwnd.value = hwnd
             return False
@@ -159,9 +167,17 @@ def find_game_window() -> int | None:
     _game_hwnd = found_hwnd.value if found_hwnd.value else None
 
     if _game_hwnd:
-        logger.debug(f"Game window found: 0x{_game_hwnd:08X}")
+        length = _user32.GetWindowTextLengthW(_game_hwnd)
+        buf = ctypes.create_unicode_buffer(length + 1)
+        _user32.GetWindowTextW(_game_hwnd, buf, length + 1)
+        class_buf = ctypes.create_unicode_buffer(256)
+        _user32.GetClassNameW(_game_hwnd, class_buf, 256)
+        logger.info(
+            f"Game window: 0x{_game_hwnd:08X} "
+            f"class={class_buf.value} title='{buf.value or ''}'"
+        )
     else:
-        logger.debug(f"No window with '{title_keyword}' found")
+        logger.warning(f"No UnrealWindow with title matching '{title_keyword}' found")
 
     return _game_hwnd
 
@@ -201,3 +217,88 @@ def is_game_focused() -> bool:
         return fg == _game_hwnd
     except Exception:
         return False
+
+
+def get_game_window_rect() -> tuple | None:
+    """Get the game window's screen rectangle via GetWindowRect.
+
+    Returns:
+        (left, top, right, bottom) in screen coordinates, or None.
+    """
+    global _game_hwnd, _user32
+    _init_user32()
+
+    if _game_hwnd is None:
+        find_game_window()
+    if _game_hwnd is None:
+        return None
+
+    try:
+        rect = wintypes.RECT()
+        if _user32.GetWindowRect(_game_hwnd, ctypes.byref(rect)):
+            return (rect.left, rect.top, rect.right, rect.bottom)
+    except Exception as e:
+        logger.debug(f"get_game_window_rect error: {e}")
+    return None
+
+
+def offset_roi_to_window(roi: dict) -> dict:
+    """Offset an ROI defined at 1280×720 baseline to screen coordinates.
+
+    1. Gets game window client area screen position (ClientToScreen)
+    2. Scales ROI from 1280×720 to actual client area size
+    3. Offsets by client area screen position
+
+    Falls back to screen-resolution scaling if game window not found.
+    """
+    global _game_hwnd, _user32
+    _init_user32()
+
+    if _game_hwnd is None:
+        find_game_window()
+    if _game_hwnd is None:
+        return _scale_roi_to_screen(roi)
+
+    try:
+        client_rect = wintypes.RECT()
+        if not _user32.GetClientRect(_game_hwnd, ctypes.byref(client_rect)):
+            return _scale_roi_to_screen(roi)
+
+        client_w = client_rect.right - client_rect.left
+        client_h = client_rect.bottom - client_rect.top
+        if client_w <= 0 or client_h <= 0:
+            return _scale_roi_to_screen(roi)
+
+        pt = wintypes.POINT(0, 0)
+        _user32.ClientToScreen(_game_hwnd, ctypes.byref(pt))
+
+        scale_x = client_w / 1280.0
+        scale_y = client_h / 720.0
+
+        return {
+            "x": int(round(pt.x + roi["x"] * scale_x)),
+            "y": int(round(pt.y + roi["y"] * scale_y)),
+            "width": int(round(roi["width"] * scale_x)),
+            "height": int(round(roi["height"] * scale_y)),
+        }
+    except Exception as e:
+        logger.debug(f"offset_roi_to_window error: {e}")
+        return _scale_roi_to_screen(roi)
+
+
+def _scale_roi_to_screen(roi: dict) -> dict:
+    """Fallback: scale ROI from 1280×720 to primary monitor resolution."""
+    try:
+        import mss
+        sct = mss.mss()
+        monitor = sct.monitors[1]
+        scale_x = monitor["width"] / 1280.0
+        scale_y = monitor["height"] / 720.0
+        return {
+            "x": int(round(roi["x"] * scale_x)),
+            "y": int(round(roi["y"] * scale_y)),
+            "width": int(round(roi["width"] * scale_x)),
+            "height": int(round(roi["height"] * scale_y)),
+        }
+    except Exception:
+        return dict(roi)
