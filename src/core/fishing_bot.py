@@ -458,56 +458,33 @@ class AfkWaitState(FishingState):
 
 
 class DismissResultState(FishingState):
-    """Wait for settlement screen, then dismiss it (MaaNTE auto_fish.py pattern).
+    """After a successful catch: wait 1.5s for the result screen animation,
+    then press Esc to dismiss it and continue to the next fishing cycle.
 
-    Flow:
-      1. Wait up to 15s for settlement screen to appear (template match)
-      2. Once found: press Esc, verify it disappears, retry up to 5 times
-      3. If settlement never appears after timeout, continue anyway
+    For failures (escape / hook missed), the state machine routes directly
+    to RecoveringState — no Esc is pressed in that case.
     """
 
-    DISMISS_MAX_RETRIES = 5     # max dismiss attempts
+    DISMISS_WAIT = 1.5          # seconds to wait for result screen to appear
+    DISMISS_POST_KEY = 0.3      # seconds to wait after Esc before proceeding
 
-    def __init__(self, machine: StateMachine, input_provider: InputProvider,
-                 screen: GameScreenDetector) -> None:
+    def __init__(self, machine: StateMachine, input_provider: InputProvider) -> None:
         super().__init__(machine, "DISMISS_RESULT")
         self._input = input_provider
-        self._screen = screen
-        self._dismiss_delay: float = config.get(
-            "timing.slider_result_dismiss_delay", 0.8
-        )
-
-    def _dismiss_click(self) -> None:
-        """Click center of game window (PostMessage, same as F key method)."""
-        from src.utils.window_focus import get_game_window_rect
-        rect = get_game_window_rect()
-        if rect is not None:
-            left, top, right, bottom = rect
-            cx, cy = (left + right) // 2, (top + bottom) // 2
-        else:
-            cx, cy = 960, 540
-        self._input.click(cx, cy)
-        time.sleep(0.1)
 
     def on_enter(self) -> None:
         super().on_enter()
         focus_game_window()
-        time.sleep(self._dismiss_delay)
+        time.sleep(0.1)
 
-        # Click to dismiss result (Esc exits fishing UI, so click only)
-        for i in range(self.DISMISS_MAX_RETRIES):
-            self._dismiss_click()
-            time.sleep(0.5)
-            if self._screen.has_settlement_template:
-                found, _ = self._screen.check_settlement()
-                if not found:
-                    logger.info(f"Dismiss: OK (attempt {i + 1})")
-                    break
-            else:
-                logger.info(f"Dismiss: click ×{i + 1}")
-                break
-        else:
-            logger.warning("Dismiss: max retries, continuing")
+        logger.info(f"Fish caught! Waiting {self.DISMISS_WAIT}s for result screen...")
+        time.sleep(self.DISMISS_WAIT)
+
+        logger.info("Pressing Esc to dismiss result screen")
+        self._input.key_down("esc")
+        time.sleep(0.06)
+        self._input.key_up("esc")
+        time.sleep(self.DISMISS_POST_KEY)
 
     def tick(self) -> Optional[Event]:
         return Event.COOLDOWN_DONE
@@ -638,7 +615,7 @@ class FishingBot:
             m, self._capture, self._input, self._slider_detector, screen, self._stats
         )
         afk_wait = AfkWaitState(m, self._input, self._stats)
-        dismiss = DismissResultState(m, self._input, screen)
+        dismiss = DismissResultState(m, self._input)
         cooldown = CooldownState(m)
         recovering = RecoveringState(m, self._input)
         error_stop = ErrorStopState(m)
