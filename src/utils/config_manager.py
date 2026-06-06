@@ -160,7 +160,7 @@ class ConfigManager:
         """Validate required fields and set defaults for missing optional fields."""
         # Ensure top-level sections exist
         defaults = {
-            "game_window": {"title_keyword": "", "use_window_capture": False},
+            "game_window": {"title_keyword": "异环"},
             "rois": {
                 "fishing_button_area": {"x": 1116, "y": 600, "width": 133, "height": 97},
                 "slider_area": {"x": 401, "y": 39, "width": 481, "height": 24},
@@ -168,35 +168,27 @@ class ConfigManager:
                 "escape_area": {"x": 590, "y": 349, "width": 99, "height": 22},
             },
             "timing": {
-                "cast_delay": 0.5,
                 "blue_wait_timeout": 30.0,
                 "afk_wait_delay": 15.0,
                 "cooldown_delay": 2.0,
                 "detection_interval": 0.05,
                 "retry_delay": 3.0,
-                "button_click_delay": 0.3,
                 "slider_timeout": 30.0,
                 "slider_start_grace_period": 5.0,
                 "slider_game_end_confirm_frames": 5,
                 "slider_result_dismiss_delay": 0.8,
-                "settlement_wait_timeout": 15.0,
-                "settlement_dismiss_retries": 5,
                 "ensure_fish_game_retries": 10,
             },
-            "keys": {},
             "detection": {
                 "button_blue_bgr_low": [100, 215, 250],
                 "button_blue_bgr_high": [115, 230, 255],
                 "button_blue_min_pixels": 40,
                 "button_blue_confirm_frames": 3,
                 "slider_dead_zone": 10,
-                "slider_periodic_f_key": True,
-                "slider_periodic_f_interval": 10,
             },
             "template": {
-                "enabled": True,
                 "template_dir": "./config/templates",
-                "slider_threshold": 0.65,
+                "slider_threshold": 0.55,
             },
             "input": {
                 "method": "auto",
@@ -204,16 +196,13 @@ class ConfigManager:
             },
             "bot": {
                 "max_consecutive_failures": 5,
-                "max_retries_per_state": 3,
                 "auto_start_on_launch": False,
                 "slider_mode": "active",
                 "bite_detect_mode": "timer",
                 "bite_timer_seconds": 10.0,
             },
             "debug": {
-                "enabled": False,
                 "overlay_enabled": False,
-                "save_screenshots": False,
                 "screenshot_dir": "./debug_screenshots",
                 "log_level": "INFO",
                 "log_to_file": True,

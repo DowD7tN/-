@@ -14,10 +14,11 @@ Slider tracking follows MaaNTE auto_fish.py template-matching pattern:
     Every 10 frames: release A/D → tap F → resume A/D (MaaNTE pattern).
 """
 import time
-from typing import Any, Optional
+from typing import Optional
 
 from src.core.state_machine import Event, FishingState, StateMachine
 from src.detection.button_detector import ButtonDetector
+from src.detection.game_screen_detector import GameScreenDetector
 from src.detection.screen_capture import CaptureManager
 from src.detection.slider_tracker import SliderDetector
 from src.input.input_provider import InputProvider
@@ -53,68 +54,51 @@ class PausedState(FishingState):
 
 
 class CastRodState(FishingState):
-    """Pre-cast scene check + F×5 cast (MaaNTE ensure_fish_game pattern).
-
-    Before casting, verifies we're actually in the fishing UI.
-    If a settlement screen is stuck from a previous run, dismisses it first.
-    """
+    """Pre-cast scene check + F×5 cast (MaaNTE ensure_fish_game pattern)."""
 
     def __init__(self, machine: StateMachine, input_provider: InputProvider,
-                 capture: CaptureManager) -> None:
+                 screen: GameScreenDetector) -> None:
         super().__init__(machine, "CAST_ROD")
         self._input = input_provider
-        self._capture = capture
-        self._settle_tpl: Any = None
-        self._settle_roi = {"x": 566, "y": 642, "width": 150, "height": 23}
-        self._load_settle_template()
+        self._screen = screen
 
-    def _load_settle_template(self) -> None:
-        import os, cv2
-        td = config.get("template.template_dir", "./config/templates")
-        if not os.path.isabs(td):
-            td = os.path.normpath(
-                os.path.join(os.path.dirname(__file__), "..", "..", td)
-            )
-        path = os.path.join(td, "settlement_blank.png")
-        if os.path.isfile(path):
-            self._settle_tpl = cv2.imread(path, cv2.IMREAD_COLOR)
+    def _dismiss_click(self) -> None:
+        """Click center of game window (same PostMessage method as F key)."""
+        from src.utils.window_focus import get_game_window_rect
+        rect = get_game_window_rect()
+        if rect is not None:
+            left, top, right, bottom = rect
+            cx, cy = (left + right) // 2, (top + bottom) // 2
+        else:
+            cx, cy = 960, 540
+        # Use same PostMessage pattern that works for F key
+        self._input.click(cx, cy)
+        time.sleep(0.1)
+
+    def _dismiss_esc(self) -> None:
+        """Press Esc using same key_down+sleep+key_up pattern as F key."""
+        self._input.key_down("esc")
+        time.sleep(0.1)
+        self._input.key_up("esc")
+        time.sleep(0.1)
 
     def _ensure_fish_game(self) -> None:
-        """MaaNTE ensure_fish_game: clear stuck settlement, verify fishing UI.
-
-        Checks up to 10 times. If settlement screen is detected, dismisses it
-        and retries. Uses offset_roi_to_window() to scale ROI from 1280x720
-        baseline to actual screen coordinates.
-        """
-        import cv2
+        """Clear stuck overlays before casting (click + Esc, same method as F)."""
         max_retries = config.get("timing.ensure_fish_game_retries", 10)
         for attempt in range(max_retries):
-            if self._settle_tpl is not None:
-                # Scale ROI from 1280x720 baseline → screen coordinates
-                scaled_roi = offset_roi_to_window(self._settle_roi)
-                frame = self._capture.capture_roi(scaled_roi)
-                if frame is not None and frame.size > 0:
-                    bgr = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
-                    th, tw = self._settle_tpl.shape[:2]
-                    if bgr.shape[0] >= th and bgr.shape[1] >= tw:
-                        res = cv2.matchTemplate(bgr, self._settle_tpl, cv2.TM_CCOEFF_NORMED)
-                        _, max_val, _, _ = cv2.minMaxLoc(res)
-                        if max_val >= 0.8:
-                            logger.info(
-                                f"ensure_fish_game: settlement found (attempt {attempt + 1}), "
-                                f"conf={max_val:.2f}, dismissing"
-                            )
-                            self._input.press_key("esc")
-                            time.sleep(0.5)
-                            self._input.press_key("esc")
-                            time.sleep(0.3)
-                            continue
-
-            # No settlement detected — assume we're in fishing UI
-            logger.debug(f"ensure_fish_game: OK (attempt {attempt + 1})")
+            found, conf = self._screen.check_settlement()
+            if found:
+                logger.info(
+                    f"ensure_fish_game: settlement found (attempt {attempt + 1}), "
+                    f"conf={conf:.2f}, dismissing"
+                )
+                self._dismiss_click()
+                time.sleep(0.4)
+                self._dismiss_esc()
+                time.sleep(0.2)
+                continue
             return
-
-        logger.warning("ensure_fish_game: max retries reached, casting anyway")
+        logger.warning("ensure_fish_game: max retries, casting anyway")
 
     def on_enter(self) -> None:
         super().on_enter()
@@ -230,11 +214,12 @@ class SliderGameState(FishingState):
 
     def __init__(self, machine: StateMachine, capture: CaptureManager,
                  input_provider: InputProvider, slider_detector: SliderDetector,
-                 stats: dict) -> None:
+                 screen: GameScreenDetector, stats: dict) -> None:
         super().__init__(machine, "SLIDER_GAME")
         self._capture = capture
         self._input = input_provider
         self._detector = slider_detector
+        self._screen = screen
         self._stats = stats
 
         self._timeout: float = config.get("timing.slider_timeout", 30.0)
@@ -248,14 +233,7 @@ class SliderGameState(FishingState):
         self._confirm_frames: int = 0
         self._game_end_ticks: int = 0
         self._last_retry: float = -999.0
-        self._current_ad_key: Optional[str] = None  # "a", "d", or None
-
-        # Game-end templates
-        self._settle_tpl: Any = None
-        self._escape_tpl: Any = None
-        self._settle_roi = {"x": 566, "y": 642, "width": 150, "height": 23}
-        self._escape_roi = {"x": 590, "y": 349, "width": 99, "height": 22}
-        self._load_game_end_templates()
+        self._current_ad_key: Optional[str] = None
 
     def on_enter(self) -> None:
         super().on_enter()
@@ -292,9 +270,9 @@ class SliderGameState(FishingState):
             self._input.key_up(self._current_ad_key)
         if key is not None:
             self._input.key_down(key)
-            logger.info(f"Slider key: {self._current_ad_key or 'none'} → {key}")
+            logger.debug(f"Slider key: {self._current_ad_key or 'none'} → {key}")
         elif self._current_ad_key is not None:
-            logger.info(f"Slider key: {self._current_ad_key} → RELEASE")
+            logger.debug(f"Slider key: {self._current_ad_key} → RELEASE")
         self._current_ad_key = key
 
     def _release_all(self) -> None:
@@ -358,9 +336,14 @@ class SliderGameState(FishingState):
                     return Event.HOOK_MISSED
                 return None
 
-        # ---- Game end: both cursor and green bar gone ----
+        # ---- Game end: cursor + green bar gone → check settlement ----
         if not det["has_cursor"] and not det["has_green"]:
             self._game_end_ticks += 1
+            # Check settlement/escape every frame during potential game end
+            end_event = self._check_game_end()
+            if end_event is not None:
+                self._release_all()
+                return end_event
             if self._game_end_ticks >= self._game_end_frames:
                 logger.info(f"Slider ended (UI gone {self._game_end_ticks}frames)")
                 self._release_all()
@@ -400,8 +383,8 @@ class SliderGameState(FishingState):
             else:
                 self._set_ad_key("d")  # cursor left of green → D (move right)
 
-            if self._frame % 5 == 0:
-                logger.info(
+            if self._frame % 20 == 0:
+                logger.debug(
                     f"Slider: cursor={cursor_x:.0f} green={green_x:.0f} "
                     f"offset={offset:+.0f} key={self._current_ad_key or 'none'}"
                 )
@@ -431,53 +414,15 @@ class SliderGameState(FishingState):
 
     # ---- Game-end detection -----------------------------------------------
 
-    def _load_game_end_templates(self) -> None:
-        import os, cv2
-        td = config.get("template.template_dir", "./config/templates")
-        if not os.path.isabs(td):
-            td = os.path.normpath(
-                os.path.join(os.path.dirname(__file__), "..", "..", td)
-            )
-        for name, attr in [("settlement_blank.png", "_settle_tpl"),
-                           ("escape.png", "_escape_tpl")]:
-            path = os.path.join(td, name)
-            if os.path.isfile(path):
-                tpl = cv2.imread(path, cv2.IMREAD_COLOR)
-                if tpl is not None and tpl.size > 0:
-                    setattr(self, attr, tpl)
-        if self._settle_tpl is not None:
-            logger.info(f"Templates: settle={self._settle_tpl.shape[1]}x{self._settle_tpl.shape[0]}")
-        if self._escape_tpl is not None:
-            logger.info(f"Templates: escape={self._escape_tpl.shape[1]}x{self._escape_tpl.shape[0]}")
-
-    def _match_template_roi(self, template, baseline_roi: dict) -> tuple:
-        import cv2
-        if template is None:
-            return (False, 0.0)
-        try:
-            scaled_roi = offset_roi_to_window(baseline_roi)
-            frame = self._capture.capture_roi(scaled_roi)
-            if frame is None or frame.size == 0:
-                return (False, 0.0)
-            bgr = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
-            th, tw = template.shape[:2]
-            if bgr.shape[0] < th or bgr.shape[1] < tw:
-                return (False, 0.0)
-            res = cv2.matchTemplate(bgr, template, cv2.TM_CCOEFF_NORMED)
-            _, max_val, _, _ = cv2.minMaxLoc(res)
-            return (max_val >= 0.8, max_val)
-        except Exception:
-            return (False, 0.0)
-
     def _check_game_end(self) -> Optional[Event]:
-        """Check for settlement (caught) or escape screen via template matching."""
-        found, conf = self._match_template_roi(self._settle_tpl, self._settle_roi)
+        """Check for settlement (caught) or escape screen via GameScreenDetector."""
+        found, conf = self._screen.check_settlement()
         if found:
             logger.info(f"Caught! (settlement conf={conf:.2f})")
             self._stats["caught"] = self._stats.get("caught", 0) + 1
             self._stats["casts"] = self._stats.get("casts", 0) + 1
             return Event.QTE_COMPLETE
-        found, conf = self._match_template_roi(self._escape_tpl, self._escape_roi)
+        found, conf = self._screen.check_escape()
         if found:
             logger.info(f"Escaped! (escape conf={conf:.2f})")
             self._stats["escaped"] = self._stats.get("escaped", 0) + 1
@@ -530,98 +475,62 @@ class DismissResultState(FishingState):
       3. If settlement never appears after timeout, continue anyway
     """
 
-    SETTLE_TIMEOUT = 15.0       # max wait for settlement to appear
-    DISMISS_MAX_RETRIES = 5     # max Esc presses to close settlement
-    DISMISS_CHECK_INTERVAL = 0.1
+    DISMISS_MAX_RETRIES = 5     # max dismiss attempts
 
     def __init__(self, machine: StateMachine, input_provider: InputProvider,
-                 capture: CaptureManager) -> None:
+                 screen: GameScreenDetector) -> None:
         super().__init__(machine, "DISMISS_RESULT")
         self._input = input_provider
-        self._capture = capture
+        self._screen = screen
         self._dismiss_delay: float = config.get(
             "timing.slider_result_dismiss_delay", 0.8
         )
-        self._settle_tpl = None  # type: cv2 template image | None
-        self._settle_roi: dict = {"x": 566, "y": 642, "width": 150, "height": 23}
-        self._load_template()
 
-    def _load_template(self) -> None:
-        import os
-        td = config.get("template.template_dir", "./config/templates")
-        if not os.path.isabs(td):
-            td = os.path.normpath(
-                os.path.join(os.path.dirname(__file__), "..", "..", td)
-            )
-        path = os.path.join(td, "settlement_blank.png")
-        if os.path.isfile(path):
-            import cv2
-            self._settle_tpl = cv2.imread(path, cv2.IMREAD_COLOR)
-            if self._settle_tpl is not None:
-                logger.info(f"Settlement template loaded: "
-                            f"{self._settle_tpl.shape[1]}x{self._settle_tpl.shape[0]}")
+    def _dismiss_click(self) -> None:
+        """Click center of game window (PostMessage, same as F key method)."""
+        from src.utils.window_focus import get_game_window_rect
+        rect = get_game_window_rect()
+        if rect is not None:
+            left, top, right, bottom = rect
+            cx, cy = (left + right) // 2, (top + bottom) // 2
+        else:
+            cx, cy = 960, 540
+        self._input.click(cx, cy)
+        time.sleep(0.1)
 
-    def _check_settlement(self) -> tuple[bool, float]:
-        """Capture scaled settlement ROI and template-match. Returns (found, conf)."""
-        if self._settle_tpl is None:
-            return (False, 0.0)
-        try:
-            import cv2
-            scaled_roi = offset_roi_to_window(self._settle_roi)
-            frame = self._capture.capture_roi(scaled_roi)
-            if frame is None or frame.size == 0:
-                return (False, 0.0)
-            bgr = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
-            th, tw = self._settle_tpl.shape[:2]
-            if bgr.shape[0] < th or bgr.shape[1] < tw:
-                return (False, 0.0)
-            res = cv2.matchTemplate(bgr, self._settle_tpl, cv2.TM_CCOEFF_NORMED)
-            _, max_val, _, _ = cv2.minMaxLoc(res)
-            return (max_val >= 0.8, max_val)
-        except Exception:
-            return (False, 0.0)
+    def _dismiss_esc(self) -> None:
+        """Press Esc using key_down+sleep+key_up (same pattern as working F key)."""
+        self._input.key_down("esc")
+        time.sleep(0.1)
+        self._input.key_up("esc")
+        time.sleep(0.1)
 
-    def _wait_for_settlement(self) -> bool:
-        """Wait for settlement screen to appear (scaled ROI capture)."""
-        start = time.time()
-        while time.time() - start < self.SETTLE_TIMEOUT:
-            found, conf = self._check_settlement()
-            if found:
-                logger.info(f"Settlement detected (conf={conf:.2f})")
-                return True
-            time.sleep(self.DISMISS_CHECK_INTERVAL)
-        logger.info("Settlement not detected within timeout, proceeding")
-        return False
-
-    def _dismiss_settlement(self) -> None:
-        """Press Esc repeatedly until settlement disappears (verified via capture)."""
-        for i in range(self.DISMISS_MAX_RETRIES):
-            self._input.press_key("esc")
-            time.sleep(0.35)
-            found, _ = self._check_settlement()
-            if not found:
-                logger.info(f"Settlement dismissed (attempt {i + 1})")
-                return
-            time.sleep(0.15)
-        logger.info("Settlement dismiss: max retries reached")
+    def _do_dismiss(self) -> None:
+        """One dismiss cycle: click + Esc."""
+        self._dismiss_click()
+        time.sleep(0.5)
+        self._dismiss_esc()
+        time.sleep(0.3)
 
     def on_enter(self) -> None:
         super().on_enter()
         focus_game_window()
         time.sleep(self._dismiss_delay)
-        # Phase 1: wait for settlement to appear
-        if self._settle_tpl is not None:
-            self._wait_for_settlement()
-        # Phase 2: dismiss it
-        if self._settle_tpl is not None:
-            self._dismiss_settlement()
+
+        # Always do click+Esc to dismiss result (with or without template)
+        for i in range(self.DISMISS_MAX_RETRIES):
+            self._do_dismiss()
+            if self._screen.has_settlement_template:
+                found, _ = self._screen.check_settlement()
+                if not found:
+                    logger.info(f"Dismiss: OK (attempt {i + 1})")
+                    break
+            else:
+                # No template — just trust the click+Esc and continue
+                logger.info(f"Dismiss: click+Esc ×{i + 1}")
+                break
         else:
-            # No template — fallback: press Esc twice
-            logger.info("No settlement template, pressing Esc ×2")
-            self._input.press_key("esc")
-            time.sleep(0.4)
-            self._input.press_key("esc")
-            time.sleep(0.3)
+            logger.warning("Dismiss: max retries, continuing")
 
     def tick(self) -> Optional[Event]:
         return Event.COOLDOWN_DONE
@@ -636,7 +545,7 @@ class CooldownState(FishingState):
 
     def on_enter(self) -> None:
         super().on_enter()
-        logger.debug(f"Cooldown {self._cooldown}s")
+        logger.debug(f"Cooldown {self._cooldown:.0f}s")
 
     def tick(self) -> Optional[Event]:
         if self.elapsed >= self._cooldown:
@@ -740,16 +649,19 @@ class FishingBot:
         m = self._machine
         slider_mode = config.get("bot.slider_mode", "active")
 
+        # Shared game-screen detector (settlement / escape templates)
+        screen = GameScreenDetector(self._capture)
+
         idle = IdleState(m)
         paused = PausedState(m)
-        cast = CastRodState(m, self._input, self._capture)
+        cast = CastRodState(m, self._input, screen)
         wait_bite = WaitBiteState(m, self._capture, self._button_detector)
         hook = HookState(m, self._input)
         slider_game = SliderGameState(
-            m, self._capture, self._input, self._slider_detector, self._stats
+            m, self._capture, self._input, self._slider_detector, screen, self._stats
         )
         afk_wait = AfkWaitState(m, self._input, self._stats)
-        dismiss = DismissResultState(m, self._input, self._capture)
+        dismiss = DismissResultState(m, self._input, screen)
         cooldown = CooldownState(m)
         recovering = RecoveringState(m, self._input)
         error_stop = ErrorStopState(m)

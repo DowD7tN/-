@@ -1,52 +1,40 @@
 {
-    "_schema_version": 6,
-    "_comment": "异环 Auto-Fishing Bot V6 - Slider Minigame + Template Detection",
+    "_schema_version": 7,
+    "_comment": "异环 Auto-Fishing Bot V7 — MaaNTE auto_fish.py port",
 
     "game_window": {
-        "title_keyword": "异环",
-        "use_window_capture": false
+        "title_keyword": "异环"
     },
 
     "rois": {
         "fishing_button_area": {
             "x": 1116, "y": 600, "width": 133, "height": 97,
-            "_comment": "Fishing button region for blue 'hooked' detection. 1280x720 baseline, auto-scaled to game window."
+            "_comment": "Button region for blue 'hooked' detection. 1280x720 baseline."
         },
         "slider_area": {
             "x": 401, "y": 39, "width": 481, "height": 24,
-            "_comment": "Slider QTE bar region. 1280x720 baseline (MaaNTE game_region). Auto-scaled to game window."
+            "_comment": "Slider QTE bar region. 1280x720 baseline (MaaNTE game_region)."
         },
         "settlement_area": {
             "x": 566, "y": 642, "width": 150, "height": 23,
-            "_comment": "Settlement screen bottom text region (MaaNTE settlement_region). Used to detect fish caught / dismiss result screen."
+            "_comment": "Settlement screen region (MaaNTE)."
         },
         "escape_area": {
             "x": 590, "y": 349, "width": 99, "height": 22,
-            "_comment": "Fish escaped indicator region (MaaNTE escape_region)."
+            "_comment": "Fish escaped indicator region (MaaNTE)."
         }
     },
 
     "timing": {
-        "cast_delay": 0.5,
         "blue_wait_timeout": 30.0,
         "cooldown_delay": 2.0,
         "detection_interval": 0.05,
         "retry_delay": 3.0,
-        "button_click_delay": 0.3,
         "slider_timeout": 30.0,
-        "_note_slider_timeout": "Max seconds for slider QTE before giving up",
         "slider_start_grace_period": 5.0,
-        "_note_grace": "Max time to wait for slider UI to appear after hooking",
         "slider_game_end_confirm_frames": 5,
-        "_note_end": "Consecutive frames without cursor to confirm game over",
         "slider_result_dismiss_delay": 0.8,
-        "_note_dismiss_delay": "Initial delay before looking for settlement screen after slider ends",
-        "settlement_wait_timeout": 15.0,
-        "_note_settle_wait": "Max seconds to wait for settlement screen to appear after fishing ends",
-        "settlement_dismiss_retries": 5,
-        "_note_dismiss_retries": "Max Esc presses to dismiss settlement screen (checks disappearance between each)",
         "ensure_fish_game_retries": 10,
-        "_note_ensure": "Max attempts to clear stuck UI before casting (MaaNTE ensure_fish_game pattern)",
         "afk_wait_delay": 15.0
     },
 
@@ -56,24 +44,13 @@
         "button_blue_min_pixels": 40,
         "button_blue_confirm_frames": 3,
         "slider_dead_zone": 10,
-        "_note_deadzone": "Pixels of tolerance before pressing A/D. Scaled from 1280x720 baseline.",
-        "slider_periodic_f_key": true,
-        "_note_f_key": "Press F every N frames during slider to prevent hook expiry (MaaNTE pattern)",
-        "slider_periodic_f_interval": 10
+        "_note_deadzone": "Dead zone in px at 1280x720 baseline. Auto-scaled by ROI width."
     },
 
     "template": {
-        "enabled": true,
         "template_dir": "./config/templates",
         "slider_threshold": 0.55,
-        "_note_slider": "Template match confidence threshold for slider cursor (small template, lower threshold)",
-        "bar_threshold": 0.55,
-        "_note_bar": "Template match confidence for green bar left/right boundaries",
-        "settlement_threshold": 0.8,
-        "_note_settle": "Template match confidence for settlement screen (larger, stable template)",
-        "escape_threshold": 0.8,
-        "game_end_check_interval": 10,
-        "_note_check": "Check full-frame for settlement/escape every N slider frames (MaaNTE pattern)"
+        "_note": "Template match threshold for slider cursor/bar (small templates). Settlement/escape use 0.8."
     },
 
     "input": {
@@ -83,19 +60,16 @@
 
     "bot": {
         "max_consecutive_failures": 5,
-        "max_retries_per_state": 3,
         "auto_start_on_launch": false,
         "slider_mode": "active",
-        "_note_slider_mode": "active=play slider minigame; afk=team menu trick (no detection needed)",
+        "_note_slider_mode": "active=slider minigame; afk=team menu trick",
         "bite_detect_mode": "timer",
-        "_note_bite_detect": "timer=wait N seconds then auto-hook; visual=BGR color detection",
+        "_note_bite_detect": "timer=wait N seconds then hook; visual=BGR color detection",
         "bite_timer_seconds": 10.0
     },
 
     "debug": {
-        "enabled": false,
         "overlay_enabled": false,
-        "save_screenshots": false,
         "screenshot_dir": "./debug_screenshots",
         "log_level": "INFO",
         "log_to_file": true,
