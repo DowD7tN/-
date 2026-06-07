@@ -261,9 +261,9 @@ class SliderGameState(FishingState):
             self._input.key_up(self._current_ad_key)
         if key is not None:
             self._input.key_down(key)
-            logger.debug(f"Slider key: {self._current_ad_key or 'none'} → {key}")
+            logger.info(f"Slider key: {self._current_ad_key or 'none'} → {key}")
         elif self._current_ad_key is not None:
-            logger.debug(f"Slider key: {self._current_ad_key} → RELEASE")
+            logger.info(f"Slider key: {self._current_ad_key} → RELEASE")
         self._current_ad_key = key
 
     def _release_all(self) -> None:
@@ -291,6 +291,16 @@ class SliderGameState(FishingState):
         # Capture & detect
         frame = self._capture.capture_roi(self._roi)
         det = self._detector.tick(frame)
+
+        # ---- Periodic result screen check (NTEFishingTool pattern) ----
+        # Every 10 frames, scan full screen for caught/escaped indicators.
+        # Runs regardless of slider detection state — catches result even
+        # if template matching gives false positives on the slider ROI.
+        if self._frame % 10 == 0 and self._slider_appeared:
+            end_event = self._check_game_end()
+            if end_event is not None:
+                self._release_all()
+                return end_event
 
         # ---- Wait for slider UI ----
         if not self._slider_appeared:
@@ -406,16 +416,15 @@ class SliderGameState(FishingState):
     # ---- Game-end detection -----------------------------------------------
 
     def _check_game_end(self) -> Optional[Event]:
-        """Check for settlement (caught) or escape screen via GameScreenDetector."""
-        found, conf = self._screen.check_settlement()
-        if found:
-            logger.info(f"Caught! (settlement conf={conf:.2f})")
+        """Check result screen via multi-template full-area scan."""
+        result = self._screen.check_result()
+        if result == "caught":
+            logger.info("Caught! (result screen detected)")
             self._stats["caught"] = self._stats.get("caught", 0) + 1
             self._stats["casts"] = self._stats.get("casts", 0) + 1
             return Event.QTE_COMPLETE
-        found, conf = self._screen.check_escape()
-        if found:
-            logger.info(f"Escaped! (escape conf={conf:.2f})")
+        if result == "escaped":
+            logger.info("Escaped! (escape screen detected)")
             self._stats["escaped"] = self._stats.get("escaped", 0) + 1
             self._stats["casts"] = self._stats.get("casts", 0) + 1
             return Event.QTE_TIMEOUT
@@ -458,15 +467,16 @@ class AfkWaitState(FishingState):
 
 
 class DismissResultState(FishingState):
-    """After a successful catch: wait 1.5s for the result screen animation,
-    then press Esc to dismiss it and continue to the next fishing cycle.
+    """After a successful catch: wait 2s, click to dismiss result screen.
 
-    For failures (escape / hook missed), the state machine routes directly
-    to RecoveringState — no Esc is pressed in that case.
+    Only Esc or click dismisses the result — we use click (matching
+    NTEFishingTool HandleClickToClose).
+
+    Failures go directly to CooldownState — no dismiss in that case.
     """
 
-    DISMISS_WAIT = 1.5          # seconds to wait for result screen to appear
-    DISMISS_POST_KEY = 0.3      # seconds to wait after Esc before proceeding
+    DISMISS_WAIT = 2.0          # seconds to wait for result screen
+    DISMISS_POST_CLICK = 0.3    # seconds after click
 
     def __init__(self, machine: StateMachine, input_provider: InputProvider) -> None:
         super().__init__(machine, "DISMISS_RESULT")
@@ -480,11 +490,16 @@ class DismissResultState(FishingState):
         logger.info(f"Fish caught! Waiting {self.DISMISS_WAIT}s for result screen...")
         time.sleep(self.DISMISS_WAIT)
 
-        logger.info("Pressing Esc to dismiss result screen")
-        self._input.key_down("esc")
-        time.sleep(0.06)
-        self._input.key_up("esc")
-        time.sleep(self.DISMISS_POST_KEY)
+        from src.utils.window_focus import get_game_window_rect
+        rect = get_game_window_rect()
+        if rect is not None:
+            left, top, right, bottom = rect
+            cx, cy = (left + right) // 2, (top + bottom) // 2
+        else:
+            cx, cy = 960, 540
+        logger.info(f"Clicking ({cx}, {cy}) to dismiss result screen")
+        self._input.click(cx, cy)
+        time.sleep(self.DISMISS_POST_CLICK)
 
     def tick(self) -> Optional[Event]:
         return Event.COOLDOWN_DONE
@@ -641,10 +656,10 @@ class FishingBot:
                 f"Mode: Slider (template={'yes' if self._slider_detector.has_template else 'no'})"
             )
 
-        # Slider outcomes
+        # Slider outcomes — failures go to COOLDOWN (simple wait, no Esc/click)
         m.add_transition("SLIDER_GAME", Event.QTE_COMPLETE, "DISMISS_RESULT")
-        m.add_transition("SLIDER_GAME", Event.QTE_TIMEOUT, "RECOVERING")
-        m.add_transition("SLIDER_GAME", Event.HOOK_MISSED, "RECOVERING")
+        m.add_transition("SLIDER_GAME", Event.QTE_TIMEOUT, "COOLDOWN")
+        m.add_transition("SLIDER_GAME", Event.HOOK_MISSED, "COOLDOWN")
 
         # AFK outcomes
         m.add_transition("AFK_WAIT", Event.QTE_COMPLETE, "DISMISS_RESULT")
@@ -654,7 +669,7 @@ class FishingBot:
         m.add_transition("COOLDOWN", Event.COOLDOWN_DONE, "CAST_ROD")
 
         # Error / recovery
-        m.add_transition("WAIT_BITE", Event.BITE_TIMEOUT, "RECOVERING")
+        m.add_transition("WAIT_BITE", Event.BITE_TIMEOUT, "COOLDOWN")
         m.add_transition("RECOVERING", Event.RECOVERY_DONE, "CAST_ROD")
         m.add_transition("RECOVERING", Event.ERROR_UNRECOVERABLE, "ERROR_STOP")
         m.add_transition("ERROR_STOP", Event.STOP, "SHUTDOWN")

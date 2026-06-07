@@ -55,7 +55,7 @@
 
     "input": {
         "method": "auto",
-        "methods": ["postmessage", "win32api", "legacy", "pydirectinput", "pyautogui"]
+        "methods": ["postmessage", "legacy", "win32api", "pydirectinput", "pyautogui"]
     },
 
     "bot": {

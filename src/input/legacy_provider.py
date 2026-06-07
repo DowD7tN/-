@@ -37,6 +37,7 @@ MOUSEEVENTF_ABSOLUTE = 0x8000
 KEYEVENTF_KEYDOWN = 0x0000
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_SCANCODE = 0x0008
 
 # Window message constants
 WM_ACTIVATE = 0x0006
@@ -54,6 +55,17 @@ VK_CODES: dict[str, int] = {
     "space": 0x20, "enter": 0x0D, "tab": 0x09,
     "esc": 0x1B, "escape": 0x1B,
     "1": 0x31, "2": 0x32, "3": 0x33, "4": 0x34,
+}
+
+# Hardcoded OEM scan codes (NTEFishingTool SimulateEventHandler constants).
+# keybd_event with KEYEVENTF_SCANCODE uses these directly — exactly what
+# the working C# reference sends.  Matching NTEFishingTool byte-for-byte.
+SCAN_CODES: dict[str, int] = {
+    "a": 0x1E, "d": 0x20, "f": 0x21,
+    "q": 0x10, "e": 0x12, "r": 0x13, "w": 0x11,
+    "l": 0x26,
+    "esc": 0x01, "escape": 0x01,
+    "space": 0x39, "enter": 0x1C, "tab": 0x0F,
 }
 
 
@@ -121,9 +133,17 @@ class LegacyInputProvider(InputProvider):
             self._hwnd = None
             return False
 
-    def _get_scan_code(self, vk: int) -> int:
-        """Get the real OEM scan code via MapVirtualKeyW."""
-        if self._user32 is None:
+    def _get_scan_code(self, key: str) -> int:
+        """Get OEM scan code for a key.
+
+        Uses NTEFishingTool hardcoded scan codes first (byte-exact match),
+        falls back to MapVirtualKeyW for unknown keys.
+        """
+        key_lower = key.lower()
+        if key_lower in SCAN_CODES:
+            return SCAN_CODES[key_lower]
+        vk = VK_CODES.get(key_lower)
+        if vk is None or self._user32 is None:
             return 0
         try:
             return self._user32.MapVirtualKeyW(vk, 0)  # MAPVK_VK_TO_VSC = 0
@@ -216,51 +236,65 @@ class LegacyInputProvider(InputProvider):
     # -- Keyboard -------------------------------------------------------------
 
     def press_key(self, key: str) -> bool:
+        """Press and release a key via keybd_event with KEYEVENTF_SCANCODE.
+
+        Matches NTEFishingTool SendScanCodeKeyPress exactly:
+          keybd_event(0, scanCode, KEYEVENTF_SCANCODE | KEYEVENTF_KEYDOWN, 0)
+          sleep(50ms)
+          keybd_event(0, scanCode, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP, 0)
+        """
         try:
-            vk = VK_CODES.get(key.lower())
-            if vk is None or self._user32 is None:
-                if vk is None:
-                    logger.warning(f"Legacy: unknown key '{key}'")
+            if self._user32 is None:
                 return False
 
-            scan = self._get_scan_code(vk)
+            scan = self._get_scan_code(key)
+            if scan == 0:
+                logger.warning(f"Legacy: unknown key '{key}'")
+                return False
 
-            self._activate_window()
-            self._focus_window()
-
-            self._user32.keybd_event(vk, scan, KEYEVENTF_KEYDOWN, self._extra_info)
-            time.sleep(0.03)
-            self._user32.keybd_event(vk, scan, KEYEVENTF_KEYUP, self._extra_info)
+            self._user32.keybd_event(0, scan, KEYEVENTF_SCANCODE | KEYEVENTF_KEYDOWN, 0)
+            time.sleep(0.05)
+            self._user32.keybd_event(0, scan, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP, 0)
             return True
         except Exception as e:
             logger.error(f"Legacy press_key('{key}') failed: {e}")
             return False
 
     def key_down(self, key: str) -> bool:
+        """Hold a key down via keybd_event with KEYEVENTF_SCANCODE.
+
+        Matches NTEFishingTool SendScanCodeKeyDown exactly:
+          keybd_event(0, scanCode, KEYEVENTF_SCANCODE | KEYEVENTF_KEYDOWN, 0)
+        """
         try:
-            vk = VK_CODES.get(key.lower())
-            if vk is None or self._user32 is None:
+            if self._user32 is None:
                 return False
 
-            scan = self._get_scan_code(vk)
+            scan = self._get_scan_code(key)
+            if scan == 0:
+                return False
 
-            self._activate_window()
-            self._focus_window()
-
-            self._user32.keybd_event(vk, scan, KEYEVENTF_KEYDOWN, self._extra_info)
+            self._user32.keybd_event(0, scan, KEYEVENTF_SCANCODE | KEYEVENTF_KEYDOWN, 0)
             return True
         except Exception as e:
             logger.error(f"Legacy key_down('{key}') failed: {e}")
             return False
 
     def key_up(self, key: str) -> bool:
+        """Release a held key via keybd_event with KEYEVENTF_SCANCODE.
+
+        Matches NTEFishingTool SendScanCodeKeyUp exactly:
+          keybd_event(0, scanCode, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP, 0)
+        """
         try:
-            vk = VK_CODES.get(key.lower())
-            if vk is None or self._user32 is None:
+            if self._user32 is None:
                 return False
 
-            scan = self._get_scan_code(vk)
-            self._user32.keybd_event(vk, scan, KEYEVENTF_KEYUP, self._extra_info)
+            scan = self._get_scan_code(key)
+            if scan == 0:
+                return False
+
+            self._user32.keybd_event(0, scan, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP, 0)
             return True
         except Exception as e:
             logger.error(f"Legacy key_up('{key}') failed: {e}")
