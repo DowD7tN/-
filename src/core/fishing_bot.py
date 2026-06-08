@@ -214,7 +214,9 @@ class SliderGameState(FishingState):
         self._stats = stats
 
         self._timeout: float = config.get("timing.slider_timeout", 30.0)
-        self._dead_zone: int = config.get("detection.slider_dead_zone", 10)
+        self._dead_zone: int = config.get("detection.slider_dead_zone", 20)
+        self._enter_zone: int = self._dead_zone
+        self._exit_zone: int = self._dead_zone // 2
         self._grace_period: float = config.get("timing.slider_start_grace_period", 5.0)
         self._hook_retry_interval: float = 2.0
         self._game_end_frames: int = config.get("timing.slider_game_end_confirm_frames", 5)
@@ -225,6 +227,29 @@ class SliderGameState(FishingState):
         self._game_end_ticks: int = 0
         self._last_retry: float = -999.0
         self._current_ad_key: Optional[str] = None
+
+        # Velocity prediction for control
+        self._last_cursor_x: Optional[float] = None
+        self._last_green_x: Optional[float] = None
+        self._cursor_v: float = 0.0
+        self._green_v: float = 0.0
+
+        # Minimum key hold time (anti-chatter)
+        self._last_key_change_time: float = 0.0
+
+        # CSV debug logging
+        self._csv_file: object = None
+        self._csv_path: str = ""
+
+    # Class constant: minimum hold time before allowing direction change
+    MIN_KEY_HOLD_S = 0.08      # 80ms — emergency override still allowed
+
+    # Consecutive invalid detection frames before releasing A/D key
+    CONTROL_INVALID_RELEASE_FRAMES = 8
+
+    # Cursor confidence threshold for valid control (lowered from 0.65
+    # because template=3x12 is too small — single-frame drops are common)
+    CONTROL_CURSOR_CONF_MIN = 0.60
 
     def on_enter(self) -> None:
         super().on_enter()
@@ -237,34 +262,67 @@ class SliderGameState(FishingState):
         self._game_end_ticks = 0
         self._last_retry = -999.0
         self._current_ad_key = None
+        self._last_cursor_x = None
+        self._last_green_x = None
+        self._cursor_v = 0.0
+        self._green_v = 0.0
+        self._last_key_change_time = 0.0
+        self._control_invalid_frames = 0
+
+        # Init CSV debug log if enabled
+        self._init_csv()
 
         base_roi = config.get_roi("slider_area")
         self._roi = offset_roi_to_window(base_roi)
-        self._dead_zone = max(1, int(10.0 * self._roi["width"] / 481.0))
+        base_dz = config.get("detection.slider_dead_zone", 20)
+        self._dead_zone = max(1, int(base_dz * self._roi["width"] / 481.0))
+        # Hysteresis: enter zone (start pressing) vs exit zone (stop pressing)
+        self._enter_zone = self._dead_zone
+        self._exit_zone = max(1, self._dead_zone // 2)
 
         logger.info(
             f"Slider: ROI=({self._roi['x']},{self._roi['y']}) "
-            f"{self._roi['width']}x{self._roi['height']} dz={self._dead_zone}px"
+            f"{self._roi['width']}x{self._roi['height']} "
+            f"enter={self._enter_zone}px exit={self._exit_zone}px"
         )
 
     # ---- set_ad_key (MaaNTE auto_fish.py pattern) -------------------------
 
-    def _set_ad_key(self, key: Optional[str]) -> None:
+    def _set_ad_key(self, key: Optional[str], force: bool = False,
+                     reason: str = "control") -> None:
         """MaaNTE set_ad_key: hold key_down until direction changes.
 
-        Only sends key_up/key_down when the held key actually changes.
-        Uses PostMessage (same as MaaNTE controller.post_key_down/up).
+        Minimum hold time enforced HERE (centralized) unless force=True.
+        All call sites are protected — even early exits for low confidence.
+
+        Args:
+            key: "a", "d", or None (release)
+            force: bypass minimum hold time
+            reason: why this key change is happening (for debugging)
         """
         if self._current_ad_key == key:
             return
-        if self._current_ad_key is not None:
-            self._input.key_up(self._current_ad_key)
+
+        # Centralized minimum hold time (blocks all key changes, incl. release)
+        if not force:
+            elapsed = time.monotonic() - self._last_key_change_time
+            if elapsed < self.MIN_KEY_HOLD_S:
+                return  # too soon, block this change
+
+        old = self._current_ad_key
+        if old is not None:
+            self._input.key_up(old)
         if key is not None:
             self._input.key_down(key)
-            logger.info(f"Slider key: {self._current_ad_key or 'none'} → {key}")
-        elif self._current_ad_key is not None:
-            logger.info(f"Slider key: {self._current_ad_key} → RELEASE")
         self._current_ad_key = key
+        self._last_key_change_time = time.monotonic()
+
+        logger.info(
+            "Slider key: %s → %s reason=%s",
+            old or "none",
+            key or "RELEASE",
+            reason,
+        )
 
     def _release_all(self) -> None:
         """Release held A/D key (safe to call even if nothing held)."""
@@ -304,18 +362,63 @@ class SliderGameState(FishingState):
 
         # ---- Wait for slider UI ----
         if not self._slider_appeared:
-            if det["has_green"] and det["has_cursor"]:
+            # Periodic wait-phase diagnostic log (every 5 frames)
+            if self._frame % 5 == 0:
+                tpl_w = self._detector._tpl_slider.shape[1] if self._detector._tpl_slider is not None else 0
+                tpl_h = self._detector._tpl_slider.shape[0] if self._detector._tpl_slider is not None else 0
+                logger.info(
+                    "wait slider frame=%d roi=%dx%d tpl=%dx%d "
+                    "has_g=%s gx=%s gw=%s g_src=%s g_px=%s "
+                    "has_c=%s cx=%s c_conf=%.2f c_px=%s",
+                    self._frame,
+                    self._roi.get("width", 0), self._roi.get("height", 0),
+                    tpl_w, tpl_h,
+                    det.get("has_green"),
+                    f"{det.get('green_x', 0):.0f}" if det.get("green_x") else "None",
+                    det.get("green_w", 0),
+                    det.get("green_source", "?"),
+                    det.get("green_px", 0),
+                    det.get("has_cursor"),
+                    f"{det.get('cursor_x', 0):.0f}" if det.get("cursor_x") else "None",
+                    det.get("cursor_conf", -1),
+                    det.get("cursor_px", 0),
+                )
+
+            # Validate detection before counting as "slider appeared"
+            green_valid = det["has_green"] and det["green_x"] is not None
+            cursor_valid = det["has_cursor"] and det["cursor_x"] is not None
+            cursor_conf = det.get("cursor_conf", 1.0)
+            green_w = det.get("green_w", 0)
+            roi_w = self._roi.get("width", 481)
+
+            # Green bar width sanity check: must be in [20*scale, 180*scale]
+            # and must not exceed half the ROI width
+            scale = roi_w / 481.0
+            min_w = max(3, int(20 * scale))
+            max_w = int(180 * scale)
+            green_w_ok = min_w <= green_w <= max_w and green_w < roi_w * 0.5
+
+            # Cursor confidence check
+            cursor_conf_ok = cursor_conf >= 0.65 or cursor_conf == 0.0  # 0.0 = reused
+
+            if green_valid and cursor_valid and green_w_ok and cursor_conf_ok:
                 self._confirm_frames += 1
                 if self._confirm_frames >= 3:
                     self._slider_appeared = True
                     logger.info(
                         f"Slider UI detected: green_x={det['green_x']:.0f} "
                         f"cursor_x={det['cursor_x']:.0f} "
-                        f"[green={det['green_px']}px cursor={det['cursor_px']}px]"
+                        f"green_w={green_w}px cursor_conf={cursor_conf:.2f} "
+                        f"(raw: green_px={det['green_px']} cursor_px={det['cursor_px']})"
                     )
                     self._save_diag(frame, self._roi, "start")
             else:
                 self._confirm_frames = max(0, self._confirm_frames - 1)
+                if det["has_green"] and not green_w_ok:
+                    logger.debug(
+                        f"Slider UI wait: green rejected — green_w={green_w} "
+                        f"(valid range [{min_w}, {max_w}], roi_w={roi_w})"
+                    )
 
             if not self._slider_appeared:
                 # Periodic F key + game-end check during wait
@@ -354,9 +457,10 @@ class SliderGameState(FishingState):
         else:
             self._game_end_ticks = max(0, self._game_end_ticks - 1)
 
-        # ---- Periodic: F key + game-end check every 10 frames ----
+        # ---- Periodic: F key + game-end check every 20 frames ----
         # MaaNTE auto_fish.py pattern: release A/D → tap F → resume A/D
-        if self._frame % 10 == 0:
+        # Tuned from 10 to 20 frames — balance between UI polling and control stability.
+        if self._frame % 20 == 0:
             held = self._current_ad_key
             if held is not None:
                 self._input.key_up(held)
@@ -371,30 +475,245 @@ class SliderGameState(FishingState):
                 self._release_all()
                 return end_event
 
-        # ---- Direction control (MaaNTE set_ad_key) ----
-        green_x = det["green_x"]
-        cursor_x = det["cursor_x"]
+        # ---- Direction control with invalid-frame tolerance ----
+        # Transient detection drops are normal (template is only 3x12 px).
+        # Single-frame failures should NOT release the key — only release
+        # after CONTROL_INVALID_RELEASE_FRAMES consecutive invalid frames.
+        green_x = det.get("green_x")
+        cursor_x = det.get("cursor_x")
+        cursor_conf = det.get("cursor_conf", 1.0)
+        green_source = det.get("green_source", "")
 
-        if cursor_x is not None and green_x is not None:
-            offset = cursor_x - green_x
-            if abs(offset) <= self._dead_zone:
-                self._set_ad_key(None)
-            elif offset > 0:
-                self._set_ad_key("a")  # cursor right of green → A (move left)
-            else:
-                self._set_ad_key("d")  # cursor left of green → D (move right)
+        # cursor_conf == 0.0 means "reused" (template miss but within
+        # CURSOR_MISS_LIMIT) — position is still valid, allow it.
+        cursor_conf_ok = (
+            cursor_conf >= self.CONTROL_CURSOR_CONF_MIN
+            or cursor_conf == 0.0
+        )
 
-            if self._frame % 20 == 0:
-                logger.debug(
-                    f"Slider: cursor={cursor_x:.0f} green={green_x:.0f} "
-                    f"offset={offset:+.0f} key={self._current_ad_key or 'none'}"
-                )
+        valid_control = (
+            self._slider_appeared
+            and green_x is not None
+            and cursor_x is not None
+            and cursor_conf_ok
+            and bool(green_source)
+        )
+
+        if not valid_control:
+            self._control_invalid_frames += 1
+
+            logger.info(
+                "slider frame=%d valid=False invalid=%d gx=%s cx=%s c_conf=%.2f "
+                "g_src=%s key=%s",
+                self._frame,
+                self._control_invalid_frames,
+                f"{green_x:.1f}" if green_x is not None else "None",
+                f"{cursor_x:.1f}" if cursor_x is not None else "None",
+                cursor_conf,
+                green_source or "?",
+                self._current_ad_key or "none",
+            )
+
+            if self._control_invalid_frames >= self.CONTROL_INVALID_RELEASE_FRAMES:
+                self._set_ad_key(None, reason="invalid_control_5frames")
+
+            # Still log CSV for invalid frames (offset=None)
+            self._log_csv(det, green_x, cursor_x, None, None)
+            return None
+
+        self._control_invalid_frames = 0
+
+        # Simple offset
+        offset = cursor_x - green_x
+
+        # ---- Hysteresis control ----
+        new_key: Optional[str] = None
+
+        if self._current_ad_key is None:
+            if offset > self._enter_zone:
+                new_key = "a"
+            elif offset < -self._enter_zone:
+                new_key = "d"
         else:
-            self._set_ad_key(None)
+            if abs(offset) <= self._exit_zone:
+                new_key = None  # release
+            elif offset > self._enter_zone:
+                new_key = "a"
+            elif offset < -self._enter_zone:
+                new_key = "d"
+            else:
+                new_key = self._current_ad_key  # keep in hysteresis band
+
+        self._set_ad_key(new_key, reason="normal_control")
+
+        # ---- Detailed per-frame control log (INFO level, every frame) ----
+        logger.info(
+            "slider control frame=%d appeared=%s gx=%.1f cx=%.1f offset=%+.1f "
+            "g_w=%s g_src=%s c_conf=%.2f key=%s->%s enter=%d exit=%d",
+            self._frame,
+            self._slider_appeared,
+            green_x if green_x else -1,
+            cursor_x if cursor_x else -1,
+            offset,
+            det.get("green_w", "?"),
+            green_source or "?",
+            cursor_conf,
+            self._current_ad_key or "none",
+            new_key or "none",
+            self._enter_zone,
+            self._exit_zone,
+        )
+
+        # CSV debug logging
+        self._log_csv(det, green_x, cursor_x, offset, offset)
 
         return None
 
     # ---- Diagnostics ------------------------------------------------------
+
+    def _init_csv(self) -> None:
+        """Create CSV debug log file with headers if enabled in config."""
+        if not config.get("debug.csv_log_enabled", False):
+            self._csv_file = None
+            return
+        try:
+            import os, csv
+            from datetime import datetime
+            log_dir = config.get("debug.log_dir", "./logs")
+            os.makedirs(log_dir, exist_ok=True)
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            self._csv_path = os.path.join(log_dir, f"slider_debug_{ts}.csv")
+            self._csv_file = open(self._csv_path, "w", newline="")
+            writer = csv.writer(self._csv_file)
+            writer.writerow([
+                "frame", "time", "green_raw", "green_smooth", "green_source",
+                "cursor_raw", "cursor_smooth", "cursor_source",
+                "cursor_conf", "offset", "pred_offset", "key",
+                "cursor_v", "green_v", "enter_zone", "exit_zone"
+            ])
+            self._csv_file.flush()
+            logger.info(f"CSV debug log: {self._csv_path}")
+        except Exception as e:
+            logger.debug(f"CSV init failed: {e}")
+            self._csv_file = None
+
+    def _log_csv(self, det: dict, raw_green: float, raw_cursor: float,
+                 offset: float, pred_offset: float) -> None:
+        """Write one frame of detection data to CSV."""
+        if self._csv_file is None:
+            return
+        try:
+            import csv
+            writer = csv.writer(self._csv_file)
+            writer.writerow([
+                self._frame, f"{self.elapsed:.3f}",
+                f"{raw_green:.1f}" if raw_green else "",
+                f"{det.get('green_x', ''):.1f}" if det.get("green_x") else "",
+                det.get("green_source", ""),
+                f"{raw_cursor:.1f}" if raw_cursor else "",
+                f"{det.get('cursor_x', ''):.1f}" if det.get("cursor_x") else "",
+                det.get("cursor_source", ""),
+                f"{det.get('cursor_conf', 0):.3f}",
+                f"{offset:.1f}" if offset is not None else "",
+                f"{pred_offset:.1f}" if pred_offset is not None else "",
+                self._current_ad_key or "",
+                f"{self._cursor_v:.2f}", f"{self._green_v:.2f}",
+                self._enter_zone, self._exit_zone
+            ])
+            if self._frame % 10 == 0:
+                self._csv_file.flush()
+        except Exception:
+            pass
+
+    def _close_csv(self) -> None:
+        """Close CSV log file."""
+        if self._csv_file is not None:
+            try:
+                self._csv_file.close()
+                logger.info(f"CSV log saved: {self._csv_path}")
+            except Exception:
+                pass
+            self._csv_file = None
+
+    def save_slider_debug(self, frame, det, tag=""):
+        """Save a debug image of the slider ROI with detection overlay.
+
+        Call from tick() e.g. every 20 frames: self.save_slider_debug(frame, det)
+        Saves to debug_screenshots/slider_debug_<tag>_<ts>.png
+        """
+        try:
+            import os, cv2
+            from datetime import datetime
+            debug_dir = config.get("debug.screenshot_dir", "./debug_screenshots")
+            os.makedirs(debug_dir, exist_ok=True)
+
+            if frame is None or frame.size == 0:
+                return
+            img = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR).copy()
+            h, w = img.shape[:2]
+
+            green_x = det.get("green_x")
+            cursor_x = det.get("cursor_x")
+            green_w = det.get("green_w", 0)
+            offset = det.get("offset")
+
+            # Green bar center line
+            if green_x is not None:
+                gx = int(green_x)
+                cv2.line(img, (gx, 0), (gx, h - 1), (0, 255, 0), 2)
+                # Width box
+                if green_w > 0:
+                    x1 = max(0, int(green_x - green_w / 2))
+                    x2 = min(w - 1, int(green_x + green_w / 2))
+                    cv2.rectangle(img, (x1, 2), (x2, h - 3), (0, 255, 0), 1)
+                cv2.putText(img, f"G {gx} w={green_w}", (gx + 5, 15),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 255, 0), 1)
+
+            # Cursor line
+            if cursor_x is not None:
+                cx = int(cursor_x)
+                cv2.line(img, (cx, 0), (cx, h - 1), (255, 0, 0), 2)
+                cv2.putText(img, f"C {cx}", (cx + 5, 30),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 0, 0), 1)
+
+            # Dead zones
+            if green_x is not None:
+                gx = int(green_x)
+                for zx, color, label in [
+                    (gx - self._enter_zone, (0, 140, 255), "enter"),
+                    (gx + self._enter_zone, (0, 140, 255), ""),
+                    (gx - self._exit_zone, (255, 140, 0), "exit"),
+                    (gx + self._exit_zone, (255, 140, 0), ""),
+                ]:
+                    if 0 <= zx < w:
+                        cv2.line(img, (zx, 0), (zx, min(6, h - 1)), color, 1)
+                        if label:
+                            cv2.putText(img, label, (zx + 2, 10),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.3, color, 1)
+
+            # Info text
+            texts = [
+                f"frame={self._frame} offset={offset:+.1f}" if offset else f"frame={self._frame}",
+                f"key={self._current_ad_key or 'none'}",
+                f"g_src={det.get('green_source','')} c_src={det.get('cursor_source','')}",
+                f"g_px={det.get('green_px',0)} c_px={det.get('cursor_px',0)}",
+                f"c_conf={det.get('cursor_conf',0):.2f}",
+            ]
+            y0 = h - 8 * len(texts) - 4
+            for text in texts:
+                cv2.putText(img, text, (4, y0),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.33, (255, 255, 255), 1,
+                            cv2.LINE_AA)
+                y0 += 12
+
+            ts = datetime.now().strftime("%H%M%S")
+            tag_str = f"_{tag}" if tag else ""
+            path = os.path.join(debug_dir, f"slider_debug{tag_str}_{ts}_{self._frame:04d}.png")
+            cv2.imwrite(path, img)
+            return path
+        except Exception as e:
+            logger.debug(f"save_slider_debug error: {e}")
+            return None
 
     def _save_diag(self, frame, roi: dict, tag: str = "diag") -> None:
         try:
@@ -432,6 +751,7 @@ class SliderGameState(FishingState):
 
     def on_exit(self) -> None:
         self._release_all()
+        self._close_csv()
         super().on_exit()
 
 

@@ -49,8 +49,9 @@
 
     "template": {
         "template_dir": "./config/templates",
-        "slider_threshold": 0.55,
-        "_note": "Template match threshold for slider cursor/bar (small templates). Settlement/escape use 0.8."
+        "slider_threshold": 0.70,
+        "leftright_threshold": 0.62,
+        "_note": "Template match thresholds: slider cursor=0.70, green bar left/right=0.62."
     },
 
     "input": {
@@ -71,6 +72,8 @@
     "debug": {
         "overlay_enabled": false,
         "screenshot_dir": "./debug_screenshots",
+        "csv_log_enabled": false,
+        "_note_csv": "Set true to save per-frame slider detection data to CSV for analysis.",
         "log_level": "INFO",
         "log_to_file": true,
         "log_dir": "./logs"
