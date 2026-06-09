@@ -108,7 +108,7 @@ exe = EXE(
     upx=True,
     upx_exclude=[],
     runtime_tmpdir=None,
-    console=True,           # Show console for log output
+    console=False,          # Hide console window
     icon=None,              # Set to .ico path to add icon
     # Request admin privileges on launch
     uac_admin=True,
