@@ -154,15 +154,24 @@ class WaitBiteState(FishingState):
         return None
 
     def _tick_visual(self) -> Optional[Event]:
-        if self.elapsed > self._timeout:
-            logger.warning(f"Bite timeout after {self.elapsed:.1f}s")
-            return Event.BITE_TIMEOUT
         roi = offset_roi_to_window(config.get_roi("fishing_button_area"))
         frame = self._capture.capture_roi(roi)
         is_blue, _ = self._detector.tick(frame)
         if is_blue:
             logger.info(f"Fish hooked! (blue_px={self._detector.blue_pixels})")
             return Event.BITE_DETECTED
+        # Fallback: if the bite is never visually confirmed, hook anyway once
+        # the timeout elapses (don't abandon the cast).
+        if self.elapsed > self._timeout:
+            logger.info(
+                f"Bite not seen in {self._timeout:.0f}s — hooking as fallback "
+                f"(last blue_px={self._detector.blue_pixels})"
+            )
+            return Event.BITE_DETECTED
+        if self.elapsed - self._last_log >= 2.0:
+            self._last_log = self.elapsed
+            remaining = max(0, self._timeout - self.elapsed)
+            logger.info(f"Watching for bite... {remaining:.0f}s")
         return None
 
 
@@ -254,7 +263,6 @@ class SliderGameState(FishingState):
     def on_enter(self) -> None:
         super().on_enter()
         focus_game_window()
-        time.sleep(0.15)
         self._detector.reset()
         self._frame = 0
         self._slider_appeared = False
@@ -398,12 +406,16 @@ class SliderGameState(FishingState):
             max_w = int(180 * scale)
             green_w_ok = min_w <= green_w <= max_w and green_w < roi_w * 0.5
 
-            # Cursor confidence check
-            cursor_conf_ok = cursor_conf >= 0.65 or cursor_conf == 0.0  # 0.0 = reused
+            # Cursor confidence check — aligned with control-layer threshold
+            # (CONTROL_CURSOR_CONF_MIN) so cold-start isn't stricter than control.
+            cursor_conf_ok = (
+                cursor_conf >= self.CONTROL_CURSOR_CONF_MIN
+                or cursor_conf == 0.0  # 0.0 = reused
+            )
 
             if green_valid and cursor_valid and green_w_ok and cursor_conf_ok:
                 self._confirm_frames += 1
-                if self._confirm_frames >= 3:
+                if self._confirm_frames >= 2:
                     self._slider_appeared = True
                     logger.info(
                         f"Slider UI detected: green_x={det['green_x']:.0f} "
@@ -413,7 +425,7 @@ class SliderGameState(FishingState):
                     )
                     self._save_diag(frame, self._roi, "start")
             else:
-                self._confirm_frames = max(0, self._confirm_frames - 1)
+                self._confirm_frames = 0
                 if det["has_green"] and not green_w_ok:
                     logger.debug(
                         f"Slider UI wait: green rejected — green_w={green_w} "

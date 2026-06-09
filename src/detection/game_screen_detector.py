@@ -33,9 +33,8 @@ class GameScreenDetector:
     def _load_templates(self) -> None:
         td = self._config.get("template.template_dir", "./config/templates")
         if not os.path.isabs(td):
-            td = os.path.normpath(
-                os.path.join(os.path.dirname(__file__), "..", "..", td)
-            )
+            from src.utils.paths import get_project_root
+            td = os.path.normpath(os.path.join(get_project_root(), td))
         # NTEFishingTool FishWeightGram template (1440p native)
         path = os.path.join(td, "fish_weight.png")
         if os.path.isfile(path):

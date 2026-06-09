@@ -51,9 +51,13 @@ class SliderDetector:
     GREEN_JUMP_THRESHOLD = 25      # px — beyond this use fast alpha
     GREEN_ALPHA_SLOW = 0.35        # normal smoothing (small jitter)
     GREEN_ALPHA_FAST = 0.70        # fast response (large movement)
-    CURSOR_JUMP_THRESHOLD = 25     # px — beyond this use fast alpha
-    CURSOR_ALPHA_SLOW = 0.45       # normal smoothing
-    CURSOR_ALPHA_FAST = 0.85       # fast response
+    CURSOR_JUMP_THRESHOLD = 8      # px — beyond this use fast alpha (very responsive)
+    CURSOR_ALPHA_SLOW = 0.85       # normal smoothing (high — minimal lag)
+    CURSOR_ALPHA_FAST = 1.0        # fast response (no smoothing — track raw)
+
+    # Yellow cursor color fallback (robust day & night when slider template
+    # fails — e.g. dark night background that breaks CLAHE gray matching).
+    CURSOR_COLOR_CONF = 0.70       # pseudo-confidence for color-detected cursor
 
     def __init__(self) -> None:
         self._config = ConfigManager()
@@ -111,9 +115,9 @@ class SliderDetector:
     def _load_templates(self) -> None:
         td = self._config.get("template.template_dir", "./config/templates")
         if not os.path.isabs(td):
-            td = os.path.normpath(
-                os.path.join(os.path.dirname(__file__), "..", "..", td)
-            )
+            # Resolve relative template dir against project root (works frozen + source)
+            from src.utils.paths import get_project_root
+            td = os.path.normpath(os.path.join(get_project_root(), td))
 
         def _load_bgr_mask(name):
             """Load template preserving alpha channel as mask."""
@@ -467,16 +471,31 @@ class SliderDetector:
             result["cursor_px"] = 1
             result["cursor_conf"] = slider_conf
         else:
-            self._cursor_miss += 1
-            if self._cursor_miss < self.CURSOR_MISS_LIMIT and self._last_cursor_x is not None:
-                self._cursor_x = self._last_cursor_x
-                self._cursor_source = "reused"
+            # Template failed — try yellow color fallback before reusing.
+            # Critical for night lighting, where the grayscale slider template
+            # fails but the yellow cursor bar is still vivid.
+            color_cx, color_ok = self._detect_yellow_cursor(bgr)
+            if color_ok and color_cx is not None:
+                self._cursor_x = color_cx
+                self._last_cursor_x = color_cx
+                self._cursor_miss = 0
+                self._cursor_source = "detected"
+                self._last_cursor_raw = color_cx
                 result["has_cursor"] = True
-                result["cursor_x"] = self._cursor_x
-                result["cursor_conf"] = 0.0
+                result["cursor_x"] = color_cx
+                result["cursor_px"] = 1
+                result["cursor_conf"] = self.CURSOR_COLOR_CONF
             else:
-                self._cursor_x = None
-                self._cursor_source = ""
+                self._cursor_miss += 1
+                if self._cursor_miss < self.CURSOR_MISS_LIMIT and self._last_cursor_x is not None:
+                    self._cursor_x = self._last_cursor_x
+                    self._cursor_source = "reused"
+                    result["has_cursor"] = True
+                    result["cursor_x"] = self._cursor_x
+                    result["cursor_conf"] = 0.0
+                else:
+                    self._cursor_x = None
+                    self._cursor_source = ""
 
         # ---- Green bar detection (edge-match with mask for boundaries) ----
         # Edge matching is more stable for structural boundaries than color matching.
@@ -588,6 +607,51 @@ class SliderDetector:
             self._green_source = ""
 
     # ---- Color fusion helper -----------------------------------------------
+
+    def _detect_yellow_cursor(self, bgr) -> tuple:
+        """HSV yellow cursor (vertical bar) detection — template fallback.
+
+        The cursor is a bright yellow vertical bar that stays vivid under
+        both day and night lighting, unlike the grayscale slider template
+        which fails when the night background darkens.
+
+        Returns (x_center: float|None, valid: bool).
+        """
+        h, w = bgr.shape[:2]
+        hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+        ymask = cv2.inRange(
+            hsv,
+            np.array([18, 80, 120], dtype=np.uint8),
+            np.array([38, 255, 255], dtype=np.uint8),
+        )
+        if cv2.countNonZero(ymask) < 5:
+            return (None, False)
+
+        contours, _ = cv2.findContours(
+            ymask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+        )
+        if not contours:
+            return (None, False)
+
+        # Cursor is a narrow, tall vertical bar. Pick the best such contour.
+        best = None
+        best_score = -1.0
+        for cnt in contours:
+            rx, ry, rw, rh = cv2.boundingRect(cnt)
+            if rh < max(4, int(h * 0.25)):   # must be reasonably tall
+                continue
+            if rw > max(6, int(w * 0.05)):    # must be narrow (vertical bar)
+                continue
+            score = rh * cv2.contourArea(cnt)
+            if score > best_score:
+                best_score = score
+                best = (rx, ry, rw, rh)
+
+        if best is None:
+            return (None, False)
+
+        rx, ry, rw, rh = best
+        return (float(rx + rw / 2.0), True)
 
     def _detect_green_color(self, bgr) -> tuple:
         """Lightweight HSV green bar center detection for template fusion.

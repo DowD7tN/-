@@ -23,6 +23,11 @@ debug_screenshots/
 debug/
 *.tmp
 
+# PyInstaller build artifacts
+build/
+dist/
+*.spec.bak
+
 # Config with local settings (keep template only)
 # config/settings.json is user-specific, keep commented
 参考

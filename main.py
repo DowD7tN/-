@@ -76,6 +76,24 @@ def _ensure_admin():
     sys.exit(0)
 
 
+def _get_project_root() -> str:
+    """Return the project root directory (works both source and frozen)."""
+    if getattr(sys, "frozen", False):
+        # PyInstaller onefile: _MEIPASS is the temp extraction directory
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return meipass
+        # PyInstaller onedir: data is in _internal/ alongside the .exe
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        internal = os.path.join(exe_dir, "_internal")
+        if os.path.isdir(internal):
+            return internal
+        return exe_dir
+    else:
+        # Source run: main.py is in the project root
+        return os.path.dirname(os.path.abspath(__file__))
+
+
 def main() -> None:
     """Main entry point."""
     _ensure_admin()
@@ -83,13 +101,13 @@ def main() -> None:
     args = parse_args()
 
     # Determine project root and config path
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    os.chdir(script_dir)
+    project_root = _get_project_root()
+    os.chdir(project_root)
 
     if args.config:
         config_path = os.path.abspath(args.config)
     else:
-        config_path = os.path.join(script_dir, "config", "settings.json")
+        config_path = os.path.join(project_root, "config", "settings.json")
 
     if not os.path.isfile(config_path):
         print(f"ERROR: Config file not found: {config_path}")

@@ -39,10 +39,10 @@
     },
 
     "detection": {
-        "button_blue_bgr_low": [100, 215, 250],
-        "button_blue_bgr_high": [115, 230, 255],
-        "button_blue_min_pixels": 40,
-        "button_blue_confirm_frames": 3,
+        "button_blue_bgr_low": [180, 105, 20],
+        "button_blue_bgr_high": [255, 155, 90],
+        "button_blue_min_pixels": 300,
+        "button_blue_confirm_frames": 2,
         "slider_dead_zone": 20,
         "_note_deadzone": "Dead zone in px at 1280x720 baseline. Auto-scaled by ROI width. Increased for EMA smoothing."
     },
@@ -64,7 +64,7 @@
         "auto_start_on_launch": false,
         "slider_mode": "active",
         "_note_slider_mode": "active=slider minigame; afk=team menu trick",
-        "bite_detect_mode": "timer",
+        "bite_detect_mode": "visual",
         "_note_bite_detect": "timer=wait N seconds then hook; visual=BGR color detection",
         "bite_timer_seconds": 10.0
     },

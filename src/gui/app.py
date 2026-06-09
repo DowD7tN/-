@@ -17,6 +17,7 @@ from src.gui.control_panel import ControlPanel
 from src.gui.debug_overlay import DebugOverlay
 from src.gui.log_viewer import LogViewer
 from src.gui.roi_selector import ROISelector
+from src.gui.template_manager import TemplateManager
 from src.input.input_provider import InputFactory
 from src.utils.config_manager import ConfigManager
 from src.utils.logger import LogManager
@@ -57,11 +58,16 @@ class FishingBotApp:
 
         # GUI widgets
         self._root: Optional[tk.Tk] = None
-        self._notebook: Optional[ttk.Notebook] = None
         self._control_panel: Optional[ControlPanel] = None
-        self._roi_selector: Optional[ROISelector] = None
         self._log_viewer: Optional[LogViewer] = None
         self._debug_overlay: Optional[DebugOverlay] = None
+
+        # Toplevel popup windows (created lazily)
+        self._log_window: Optional[tk.Toplevel] = None
+        self._config_window: Optional[tk.Toplevel] = None
+
+        # F11 hotkey edge-detection state
+        self._f11_was_down: bool = False
 
         if not headless:
             self._init_gui()
@@ -97,9 +103,9 @@ class FishingBotApp:
     def _init_gui(self) -> None:
         """Build the tkinter GUI."""
         self._root = tk.Tk()
-        self._root.title("Auto-Fishing Bot - 异环")
-        self._root.geometry("900x700")
-        self._root.minsize(800, 600)
+        self._root.title("异环 自动钓鱼助手")
+        self._root.geometry("600x520")
+        self._root.minsize(380, 420)
 
         # Try to set icon
         try:
@@ -113,12 +119,13 @@ class FishingBotApp:
             return
 
         # Build UI
-        self._build_menu()
-        self._build_notebook()
+        self._overlay_var = tk.BooleanVar(value=False)
+        self._build_main_page()
 
         # Start periodic refresh
         self._root.after(100, self._periodic_refresh)
         self._root.after(100, self._drain_logs)
+        self._root.after(50, self._poll_hotkey)
 
         # Handle window close
         self._root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -144,89 +151,72 @@ class FishingBotApp:
 
     # ---- GUI Construction -------------------------------------------------
 
-    def _build_menu(self) -> None:
-        """Create the menu bar."""
-        menubar = tk.Menu(self._root)
-
-        # File menu
-        file_menu = tk.Menu(menubar, tearoff=0)
-        file_menu.add_command(label="Load Config...", command=self._load_config)
-        file_menu.add_command(label="Save Config", command=self._save_config)
-        file_menu.add_separator()
-        file_menu.add_command(label="Exit", command=self._on_close)
-        menubar.add_cascade(label="File", menu=file_menu)
-
-        # View menu
-        view_menu = tk.Menu(menubar, tearoff=0)
-        self._overlay_var = tk.BooleanVar(value=False)
-        view_menu.add_checkbutton(
-            label="Debug Overlay",
-            variable=self._overlay_var,
-            command=self._toggle_overlay,
-        )
-        menubar.add_cascade(label="View", menu=view_menu)
-
-        # Help menu
-        help_menu = tk.Menu(menubar, tearoff=0)
-        help_menu.add_command(label="About", command=self._show_about)
-        menubar.add_cascade(label="Help", menu=help_menu)
-
-        self._root.config(menu=menubar)
-
-    def _build_notebook(self) -> None:
-        """Create the tabbed notebook with all panels."""
-        self._notebook = ttk.Notebook(self._root)
-        self._notebook.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
-
-        # ---- Tab 1: Control ----
-        control_tab = ttk.Frame(self._notebook)
-        self._notebook.add(control_tab, text="Control")
-
+    def _build_main_page(self) -> None:
+        """Create the single-page main UI."""
         self._control_panel = ControlPanel(
-            control_tab, self._shared_state, self._state_lock,
+            self._root, self._shared_state, self._state_lock,
             self._cmd_queue, self._on_close,
             worker_start_fn=lambda: self._worker.start() if self._worker else None,
+            open_log_fn=self._open_log_window,
+            export_log_fn=self._export_log,
+            open_config_fn=self._open_config_window,
+            toggle_overlay_fn=self._toggle_overlay,
         )
-        self._control_panel.pack(fill=tk.X, padx=5, pady=5)
+        self._control_panel.pack(fill=tk.BOTH, expand=True)
 
-        # Separator + quick info
-        ttk.Separator(control_tab, orient=tk.HORIZONTAL).pack(fill=tk.X, padx=5)
-        info_frame = ttk.Frame(control_tab)
-        info_frame.pack(fill=tk.BOTH, expand=True, padx=5, pady=10)
-
-        info_text = (
-            "异环 Auto-Fishing Bot V4\n\n"
-            "Quick Start:\n"
-            "1. Go to 'ROI Config' tab, capture screenshot\n"
-            "2. Draw rectangle around the fishing button (F)\n"
-            "3. Return here and press Start\n\n"
-            "AFK Fishing Method:\n"
-            "  F cast -> Wait for blue -> F hook\n"
-            "  -> L open menu -> Wait 15s -> Esc dismiss\n\n"
-            "Hotkeys:\n"
-            "  Escape = Emergency Stop\n"
-        )
-        info_label = ttk.Label(info_frame, text=info_text,
-                               justify=tk.LEFT, font=("", 9))
-        info_label.pack(anchor=tk.NW)
-
-        # ---- Tab 2: ROI Config ----
-        roi_tab = ttk.Frame(self._notebook)
-        self._notebook.add(roi_tab, text="ROI Config")
-
-        self._roi_selector = ROISelector(
-            roi_tab,
-            capture_fn=self._capture_screen,
-        )
-        self._roi_selector.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
-
-        # ---- Tab 3: Log ----
-        log_tab = ttk.Frame(self._notebook)
-        self._notebook.add(log_tab, text="Log")
-
+        # Build the (hidden) log viewer up front so it keeps draining the
+        # queue and retains entries for export even before the user opens it.
+        self._log_window = tk.Toplevel(self._root)
+        self._log_window.title("实时日志 - 异环")
+        self._log_window.geometry("760x500")
         log_manager = LogManager()
-        self._log_viewer = LogViewer(log_tab, log_manager.log_queue)
+        self._log_viewer = LogViewer(self._log_window, log_manager.log_queue)
         self._log_viewer.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+        self._log_window.protocol("WM_DELETE_WINDOW", self._log_window.withdraw)
+        self._log_window.withdraw()
+
+    # ---- Popup windows ----------------------------------------------------
+
+    def _open_log_window(self) -> None:
+        """Show the live log viewer window."""
+        if self._log_window is None:
+            return
+        self._log_window.deiconify()
+        self._log_window.lift()
+        self._log_window.focus_force()
+
+    def _export_log(self) -> None:
+        """Trigger a log export from the log viewer."""
+        if self._log_viewer:
+            self._log_viewer._export_log()
+
+    def _open_config_window(self) -> None:
+        """Show the ROI / template configuration window (tabbed Toplevel)."""
+        if self._config_window is not None and self._config_window.winfo_exists():
+            self._config_window.deiconify()
+            self._config_window.lift()
+            self._config_window.focus_force()
+            return
+
+        win = tk.Toplevel(self._root)
+        win.title("ROI / 模板配置 - 异环")
+        win.geometry("900x680")
+        self._config_window = win
+
+        notebook = ttk.Notebook(win)
+        notebook.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
+
+        roi_tab = ttk.Frame(notebook)
+        notebook.add(roi_tab, text="ROI 配置")
+        ROISelector(roi_tab, capture_fn=self._capture_screen).pack(
+            fill=tk.BOTH, expand=True, padx=5, pady=5)
+
+        tpl_tab = ttk.Frame(notebook)
+        notebook.add(tpl_tab, text="模板管理")
+        TemplateManager(tpl_tab, capture_fn=self._capture_screen).pack(
+            fill=tk.BOTH, expand=True, padx=5, pady=5)
+
+        win.protocol("WM_DELETE_WINDOW", win.withdraw)
 
     # ---- Periodic Updates -------------------------------------------------
 
@@ -252,6 +242,27 @@ class FishingBotApp:
             self._log_viewer.drain_queue()
 
         self._root.after(100, self._drain_logs)
+
+    def _poll_hotkey(self) -> None:
+        """Poll the ` (backtick) global hotkey to toggle start/stop.
+
+        Uses GetAsyncKeyState so the hotkey works even when the game window
+        (not this GUI) has focus. Edge-triggered to fire once per press.
+        """
+        if self._root is None:
+            return
+        try:
+            import ctypes
+            VK_BACKTICK = 0xC0  # VK_OEM_3, the ` / ~ key
+            pressed = bool(ctypes.windll.user32.GetAsyncKeyState(VK_BACKTICK) & 0x8000)
+            if pressed and not self._f11_was_down:
+                if self._control_panel:
+                    self._control_panel.toggle()
+            self._f11_was_down = pressed
+        except Exception:
+            pass  # Non-Windows or no user32: hotkey simply inactive
+
+        self._root.after(50, self._poll_hotkey)
 
     # ---- Actions ----------------------------------------------------------
 
@@ -311,10 +322,7 @@ class FishingBotApp:
         if self._headless:
             return  # Already running in headless mode
 
-        # Bind Escape key to stop bot
         if self._root:
-            self._root.bind("<Escape>", lambda e: self._on_close())
-
             # Auto-start if configured
             if self._config.get("bot.auto_start_on_launch", False):
                 self._root.after(500, self._auto_start)

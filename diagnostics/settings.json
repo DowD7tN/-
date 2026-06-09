@@ -1,0 +1,81 @@
+{
+    "_schema_version": 7,
+    "_comment": "异环 Auto-Fishing Bot V7 — MaaNTE auto_fish.py port",
+
+    "game_window": {
+        "title_keyword": "异环"
+    },
+
+    "rois": {
+        "fishing_button_area": {
+            "x": 1116, "y": 600, "width": 133, "height": 97,
+            "_comment": "Button region for blue 'hooked' detection. 1280x720 baseline."
+        },
+        "slider_area": {
+            "x": 401, "y": 39, "width": 481, "height": 24,
+            "_comment": "Slider QTE bar region. 1280x720 baseline (MaaNTE game_region)."
+        },
+        "settlement_area": {
+            "x": 566, "y": 642, "width": 150, "height": 23,
+            "_comment": "Settlement screen region (MaaNTE)."
+        },
+        "escape_area": {
+            "x": 590, "y": 349, "width": 99, "height": 22,
+            "_comment": "Fish escaped indicator region (MaaNTE)."
+        }
+    },
+
+    "timing": {
+        "blue_wait_timeout": 30.0,
+        "cooldown_delay": 2.0,
+        "detection_interval": 0.05,
+        "retry_delay": 3.0,
+        "slider_timeout": 30.0,
+        "slider_start_grace_period": 5.0,
+        "slider_game_end_confirm_frames": 5,
+        "slider_result_dismiss_delay": 0.8,
+        "ensure_fish_game_retries": 10,
+        "afk_wait_delay": 15.0
+    },
+
+    "detection": {
+        "button_blue_bgr_low": [100, 215, 250],
+        "button_blue_bgr_high": [115, 230, 255],
+        "button_blue_min_pixels": 40,
+        "button_blue_confirm_frames": 3,
+        "slider_dead_zone": 20,
+        "_note_deadzone": "Dead zone in px at 1280x720 baseline. Auto-scaled by ROI width. Increased for EMA smoothing."
+    },
+
+    "template": {
+        "template_dir": "./config/templates",
+        "slider_threshold": 0.70,
+        "leftright_threshold": 0.62,
+        "_note": "Template match thresholds: slider cursor=0.70, green bar left/right=0.62."
+    },
+
+    "input": {
+        "method": "auto",
+        "methods": ["postmessage", "legacy", "win32api", "pydirectinput", "pyautogui"]
+    },
+
+    "bot": {
+        "max_consecutive_failures": 5,
+        "auto_start_on_launch": false,
+        "slider_mode": "active",
+        "_note_slider_mode": "active=slider minigame; afk=team menu trick",
+        "bite_detect_mode": "timer",
+        "_note_bite_detect": "timer=wait N seconds then hook; visual=BGR color detection",
+        "bite_timer_seconds": 10.0
+    },
+
+    "debug": {
+        "overlay_enabled": false,
+        "screenshot_dir": "./debug_screenshots",
+        "csv_log_enabled": false,
+        "_note_csv": "Set true to save per-frame slider detection data to CSV for analysis.",
+        "log_level": "INFO",
+        "log_to_file": true,
+        "log_dir": "./logs"
+    }
+}

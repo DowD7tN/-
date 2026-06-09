@@ -1,185 +1,183 @@
-"""Transparent debug overlay window.
-
-Displays detection ROIs, current state, FPS, and detection events
-as a semi-transparent overlay on top of the game. Useful for
-visual debugging without alt-tabbing.
+"""游戏顶层调试悬浮层 - 重构升级版
+分层面板渲染、鱼漂咬钩外发光扩散动画、多ROI支持、文字描边高可读性
+分层：状态面板 + 统计面板 + ROI标注层，独立刷新管理
 """
 import threading
 import tkinter as tk
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
+
+OVERLAY_THEME = {
+    "transparent_base": "#000002",
+    "panel_bg": "#000000CC",
+    "panel_stroke": "#44444488",
+    "text_stroke": "#000000",
+    # 文字色
+    "text_normal": "#36FF99",
+    "text_error": "#FF5555",
+    "text_idle": "#AAAAAA",
+    # ROI配色
+    "roi_default_outline": "#36FF99",
+    "roi_bite_glow": "#FF2222",
+    "roi_error_outline": "#FF5555",
+    "roi_label_bg": "#000000BB",
+}
 
 
 class DebugOverlay:
-    """A semi-transparent, topmost window that overlays debug info.
-
-    Features:
-    - Colored ROI rectangles showing detection regions
-    - Current state name and FPS display
-    - Float bite indicator (flashes when MSE spikes)
-    - Can be toggled on/off from the main GUI
-    """
-
-    def __init__(self, shared_state: Dict[str, Any],
-                 state_lock: threading.Lock) -> None:
+    def __init__(self, shared_state: Dict[str, Any], state_lock: threading.Lock):
         self._shared_state = shared_state
         self._state_lock = state_lock
-        self._window: Optional[tk.Toplevel] = None
-        self._visible: bool = False
+        self._win: Optional[tk.Toplevel] = None
+        self._canvas: Optional[tk.Canvas] = None
+        self._visible = False
 
-        # Display state
-        self._state_text_id: Optional[int] = None
-        self._fps_text_id: Optional[int] = None
-        self._rect_ids: Dict[str, int] = {}
-        self._flash_timer: Optional[str] = None  # after() timer id
+        # 绘制元素缓存分组管理
+        self._panel_items: List[int] = []
+        self._roi_rect_cache: Dict[str, int] = {}
+        self._roi_label_bg_cache: Dict[str, int] = {}
+        self._roi_label_text_cache: Dict[str, int] = {}
 
-    def show(self) -> None:
-        """Create and show the overlay window."""
-        if self._window is not None:
-            self._window.deiconify()
+        # 咬钩发光动画状态
+        self._bite_anim_timer: Optional[str] = None
+        self._bite_glow_step = 0
+
+    def show(self):
+        if self._win is not None:
+            self._win.deiconify()
             self._visible = True
+            self.refresh()
             return
+        # 创建全屏置顶无边框透明窗口
+        self._win = tk.Toplevel()
+        self._win.title("Game Debug Overlay")
+        self._win.attributes("-topmost", True)
+        self._win.attributes("-alpha", 0.65)
+        self._win.overrideredirect(True)
+        sw, sh = self._win.winfo_screenwidth(), self._win.winfo_screenheight()
+        self._win.geometry(f"{sw}x{sh}+0+0")
+        self._win.config(bg=OVERLAY_THEME["transparent_base"])
+        self._win.attributes("-transparentcolor", OVERLAY_THEME["transparent_base"])
 
-        self._window = tk.Toplevel()
-        self._window.title("Debug Overlay")
-        self._window.attributes("-topmost", True)
-        self._window.attributes("-alpha", 0.5)
-        self._window.overrideredirect(True)  # No borders
-
-        # Full-screen transparent window
-        screen_w = self._window.winfo_screenwidth()
-        screen_h = self._window.winfo_screenheight()
-        self._window.geometry(f"{screen_w}x{screen_h}+0+0")
-
-        # Transparent background color
-        self._window.config(bg="#000000")
-        self._window.attributes("-transparentcolor", "#000000")
-
-        # Canvas for drawing
-        self._canvas = tk.Canvas(
-            self._window, bg="#000000",
-            highlightthickness=0,
-        )
+        self._canvas = tk.Canvas(self._win, bg=OVERLAY_THEME["transparent_base"], highlightthickness=0)
         self._canvas.pack(fill=tk.BOTH, expand=True)
-
-        # Initial text elements
-        self._state_text_id = self._canvas.create_text(
-            10, 10, anchor=tk.NW,
-            text="State: ---",
-            fill="#00FF00",
-            font=("Consolas", 14, "bold"),
-        )
-        self._fps_text_id = self._canvas.create_text(
-            10, 32, anchor=tk.NW,
-            text="FPS: --",
-            fill="#00FF00",
-            font=("Consolas", 12),
-        )
-
         self._visible = True
         self.refresh()
 
-    def hide(self) -> None:
-        """Hide the overlay window."""
-        if self._window:
-            self._window.withdraw()
+    def hide(self):
+        if self._win:
+            self._win.withdraw()
             self._visible = False
+            self._stop_bite_anim()
 
-    def toggle(self) -> None:
-        """Toggle overlay visibility."""
-        if self._visible:
-            self.hide()
-        else:
-            self.show()
+    def toggle(self):
+        self.hide() if self._visible else self.show()
 
     @property
     def is_visible(self) -> bool:
         return self._visible
 
-    def refresh(self) -> None:
-        """Update the overlay display from shared state.
-
-        Should be called periodically from the GUI main thread.
-        """
-        if not self._visible or self._window is None:
+    def flash_bite_animation(self):
+        """触发鱼漂咬钩扩散发光动画"""
+        if not self._visible or self._bite_anim_timer is not None:
             return
+        self._bite_glow_step = 0
+        self._bite_anim_loop()
 
+    def _bite_anim_loop(self):
+        self._bite_glow_step += 1
+        rect_id = self._roi_rect_cache.get("fishing_button_area")
+        if rect_id and self._canvas:
+            width = 2 + self._bite_glow_step
+            dash = () if self._bite_glow_step % 2 == 0 else (3,2)
+            self._canvas.itemconfig(rect_id, outline=OVERLAY_THEME["roi_bite_glow"], width=width, dash=dash)
+        if self._bite_glow_step < 10:
+            self._bite_anim_timer = self._win.after(100, self._bite_anim_loop)
+        else:
+            self._stop_bite_anim()
+
+    def _stop_bite_anim(self):
+        if self._bite_anim_timer:
+            self._win.after_cancel(self._bite_anim_timer)
+            self._bite_anim_timer = None
+        rect_id = self._roi_rect_cache.get("fishing_button_area")
+        if rect_id and self._canvas:
+            self._canvas.itemconfig(rect_id, outline=OVERLAY_THEME["roi_default_outline"], width=2, dash=())
+        self._bite_glow_step = 0
+
+    def refresh(self):
+        if not self._visible or not self._win or not self._canvas:
+            return
         try:
+            # 读取状态
             with self._state_lock:
                 state_name = self._shared_state.get("current_state", "NONE")
                 fps = self._shared_state.get("fps", 0.0)
                 stats = self._shared_state.get("stats", {})
+            # 清空旧面板文字
+            for item in self._panel_items:
+                self._canvas.delete(item)
+            self._panel_items.clear()
 
-            # Update text
-            if self._state_text_id:
-                self._canvas.itemconfig(
-                    self._state_text_id,
-                    text=f"State: {state_name}"
-                )
-            if self._fps_text_id:
-                self._canvas.itemconfig(
-                    self._fps_text_id,
-                    text=f"FPS: {fps:.1f} | Caught: {stats.get('caught', 0)} | Escaped: {stats.get('escaped', 0)}"
-                )
+            # 判定文字颜色
+            if state_name == "ERROR_STOP":
+                txt_color = OVERLAY_THEME["text_error"]
+            elif state_name in ("FISHING", "WAIT_BLUE", "REEL"):
+                txt_color = OVERLAY_THEME["text_normal"]
+            else:
+                txt_color = OVERLAY_THEME["text_idle"]
 
-            # Redraw ROI rectangles
-            self._draw_rois()
+            # 绘制左侧信息面板背景
+            bg_rect = self._canvas.create_rectangle(8,8,340,92, fill=OVERLAY_THEME["panel_bg"], outline=OVERLAY_THEME["panel_stroke"])
+            self._panel_items.append(bg_rect)
 
-            # Schedule next refresh
+            # 状态文字（带描边增强可读性）
+            txt1 = self._canvas.create_text(16,16, anchor="nw", font=("Consolas",14,"bold"),
+                                            text=f"运行状态: {state_name}", fill=txt_color)
+            txt2 = self._canvas.create_text(16,42, anchor="nw", font=("Consolas",11),
+                                            text=f"FPS: {fps:.1f}", fill=txt_color)
+            stat_text = f"捕获:{stats.get('caught',0)} | 逃脱:{stats.get('escaped',0)}"
+            txt3 = self._canvas.create_text(16,64, anchor="nw", font=("Consolas",11), text=stat_text, fill=txt_color)
+            self._panel_items.extend([txt1,txt2,txt3])
+
+            # 重绘所有ROI框与标签
+            self._redraw_all_roi()
+
+            # 循环刷新
             if self._visible:
-                self._window.after(200, self.refresh)
-
+                self._win.after(180, self.refresh)
         except tk.TclError:
-            # Window was destroyed
             self._visible = False
-            self._window = None
+            self._win = None
         except Exception:
             pass
 
-    def flash_bite(self) -> None:
-        """Briefly flash the float ROI to indicate a bite detection."""
-        if not self._visible:
-            return
-        # Implementation: briefly change float rect color
-        # (requires knowing the float rect id)
-
-    # -- Private ------------------------------------------------------------
-
-    def _draw_rois(self) -> None:
-        """Draw colored rectangles for configured ROIs."""
+    def _redraw_all_roi(self):
         from src.utils.config_manager import ConfigManager
-        config = ConfigManager()
+        cfg = ConfigManager()
+        # 清空历史ROI绘制
+        for rid in self._roi_rect_cache.values(): self._canvas.delete(rid)
+        for bid in self._roi_label_bg_cache.values(): self._canvas.delete(bid)
+        for tid in self._roi_label_text_cache.values(): self._canvas.delete(tid)
+        self._roi_rect_cache.clear()
+        self._roi_label_bg_cache.clear()
+        self._roi_label_text_cache.clear()
 
-        roi_colors = {
-            "fishing_button_area": "#00FF00",
-        }
-        labels = {
-            "fishing_button_area": "Button",
-        }
-
-        for roi_key, color in roi_colors.items():
-            roi = config.get_roi(roi_key)
-            if roi["width"] <= 0 or roi["height"] <= 0:
+        roi_list = [
+            {"key": "fishing_button_area", "label": "钓鱼交互区", "color": OVERLAY_THEME["roi_default_outline"]}
+        ]
+        for roi_info in roi_list:
+            roi_data = cfg.get_roi(roi_info["key"])
+            if roi_data["width"] <= 0 or roi_data["height"] <=0:
                 continue
-
-            # Remove old rect
-            old_id = self._rect_ids.pop(roi_key, None)
-            if old_id:
-                self._canvas.delete(old_id)
-
-            # Draw new rect
-            x1, y1 = roi["x"], roi["y"]
-            x2, y2 = x1 + roi["width"], y1 + roi["height"]
-
-            rect_id = self._canvas.create_rectangle(
-                x1, y1, x2, y2,
-                outline=color, width=2,
-            )
-            self._rect_ids[roi_key] = rect_id
-
-            # Draw label
-            self._canvas.create_text(
-                x1 + 2, y1 + 2, anchor=tk.NW,
-                text=labels.get(roi_key, roi_key),
-                fill=color,
-                font=("Consolas", 9, "bold"),
-            )
+            x1,y1 = roi_data["x"], roi_data["y"]
+            x2,y2 = x1 + roi_data["width"], y1 + roi_data["height"]
+            # ROI矩形
+            rect = self._canvas.create_rectangle(x1,y1,x2,y2, outline=roi_info["color"], width=2)
+            self._roi_rect_cache[roi_info["key"]] = rect
+            # 标签黑色背景
+            label_bg = self._canvas.create_rectangle(x1, y1, x1+72, y1+16, fill=OVERLAY_THEME["roi_label_bg"])
+            self._roi_label_bg_cache[roi_info["key"]] = label_bg
+            # 标签文字
+            label_txt = self._canvas.create_text(x1+4, y1+2, anchor="nw", font=("Consolas",9,"bold"),
+                                                  text=roi_info["label"], fill=roi_info["color"])
+            self._roi_label_text_cache[roi_info["key"]] = label_txt
