@@ -267,6 +267,7 @@ class SliderGameState(FishingState):
         self._frame = 0
         self._slider_appeared = False
         self._confirm_frames = 0
+        self._midgame_saves = 0
         self._game_end_ticks = 0
         self._last_retry = -999.0
         self._current_ad_key = None
@@ -276,6 +277,10 @@ class SliderGameState(FishingState):
         self._green_v = 0.0
         self._last_key_change_time = 0.0
         self._control_invalid_frames = 0
+
+        # Mid-game frame capture (for offline tuning of green/forest scenes).
+        # Gated by debug.save_slider_frames; throttled + capped per game.
+        self._midgame_saves = 0
 
         # Init CSV debug log if enabled
         self._init_csv()
@@ -495,6 +500,14 @@ class SliderGameState(FishingState):
         cursor_x = det.get("cursor_x")
         cursor_conf = det.get("cursor_conf", 1.0)
         green_source = det.get("green_source", "")
+
+        # Mid-game capture: save raw ROI + overlay every 10th active frame
+        # (capped) so green/forest failures can be analysed offline.
+        if (config.get("debug.save_slider_frames", False)
+                and self._frame % 10 == 0 and self._midgame_saves < 30):
+            self._midgame_saves += 1
+            self._save_diag(frame, self._roi, f"mid{self._frame:04d}")
+            self.save_slider_debug(frame, det, tag=f"mid{self._frame:04d}")
 
         # cursor_conf == 0.0 means "reused" (template miss but within
         # CURSOR_MISS_LIMIT) — position is still valid, allow it.

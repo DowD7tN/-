@@ -46,6 +46,12 @@ class SliderDetector:
     GREEN_FUSION_TEMPLATE_WEIGHT = 0.7   # template weight when both agree
     GREEN_FUSION_COLOR_WEIGHT = 0.3      # color weight when both agree
     GREEN_FUSION_DISAGREE_PX = 30        # max px between template and color to trust fusion
+    # Max jump (px) a template-only green position may differ from the last
+    # known target before it is rejected as a background false-match. The
+    # valid_region_left/right edge templates match spurious vertical edges in
+    # forest/building backgrounds and teleport across the ROI — color leads,
+    # templates only fill gaps when they stay near the last target.
+    GREEN_TPL_MAX_JUMP = 70
 
     # Dynamic EMA: jump threshold (pixels) to switch from slow to fast alpha
     GREEN_JUMP_THRESHOLD = 25      # px — beyond this use fast alpha
@@ -58,6 +64,17 @@ class SliderDetector:
     # Yellow cursor color fallback (robust day & night when slider template
     # fails — e.g. dark night background that breaks CLAHE gray matching).
     CURSOR_COLOR_CONF = 0.70       # pseudo-confidence for color-detected cursor
+
+    # Green-bar HSV range. The game progress bar is a *saturated teal/emerald*
+    # (measured H~85, S~186). Forest foliage is a *desaturated yellow-green*
+    # (measured H~40-50, S~52-79). Requiring high saturation (S>=120) and a
+    # tight teal hue (H 65-95) rejects green forest/grass backgrounds that
+    # otherwise flood the old loose range (H38+, S70+) with false positives.
+    GREEN_HSV_LOW = (65, 120, 90)
+    GREEN_HSV_HIGH = (95, 255, 255)
+    # If the green mask covers a huge fraction of the ROI, the scene is a green
+    # background (forest) rather than the bar — distrust color entirely.
+    GREEN_BG_FLOOD_RATIO = 0.45    # mask area / ROI area above this → background
 
     def __init__(self) -> None:
         self._config = ConfigManager()
@@ -557,51 +574,54 @@ class SliderDetector:
                 template_ok = True
                 template_conf = 0.0  # reused — zero confidence
 
-        # ---- Color fusion: HSV green bar as validator/corrector ----
+        # ---- Green bar center: teal COLOR is PRIMARY ----
+        # The valid_region_left/right edge templates match spurious vertical
+        # edges in high-detail backgrounds (forest foliage, buildings) and
+        # return high-confidence-but-wrong positions (measured: left/right caps
+        # land 200-500px off the real bar, conf 0.7-0.86). Saturated-teal color
+        # is far more reliable, so it leads. Templates only fill gaps when color
+        # is lost AND they stay near the last known target.
         color_x, color_px, color_ok, color_w = self._detect_green_color(bgr)
         result["green_px"] = max(result.get("green_px", 0), color_px)
-        # Track green bar width for validation
-        if color_ok:
-            result["green_w"] = color_w
 
-        if template_ok and template_green_x is not None and color_ok and color_x is not None:
-            diff = abs(template_green_x - color_x)
-            if diff < self.GREEN_FUSION_DISAGREE_PX:
-                # Template and color agree — weighted fusion
-                self._green_x = (
-                    self.GREEN_FUSION_TEMPLATE_WEIGHT * template_green_x
-                    + self.GREEN_FUSION_COLOR_WEIGHT * color_x
+        if color_ok and color_x is not None:
+            # Primary path — trust teal color directly.
+            if self.BAR_WIDTH_MIN * _bar_scale <= color_w <= self.BAR_WIDTH_MAX * _bar_scale:
+                self._last_bar_width = (
+                    (1.0 - self.BAR_WIDTH_EMA_ALPHA) * self._last_bar_width
+                    + self.BAR_WIDTH_EMA_ALPHA * color_w
                 )
-                self._green_source = "fused"
-            elif template_conf > 0.75:
-                # Strong template, color disagrees — trust template
-                self._green_x = template_green_x
-                self._green_source = "detected"
-            else:
-                # Weak template, color disagrees — trust color
-                self._green_x = color_x
-                self._green_source = "color"
-            result["has_green"] = True
-            result["green_x"] = self._green_x
-            result["green_w"] = result.get("green_w") or int(self._last_bar_width)
-            self._last_green_raw = self._green_x
-        elif template_ok and template_green_x is not None:
-            # Template only — mark as "detected" or "reused"
-            self._green_x = template_green_x
-            self._green_source = "detected" if template_conf > 0 else "reused"
-            result["has_green"] = True
-            result["green_x"] = self._green_x
-            result["green_w"] = result.get("green_w") or int(self._last_bar_width)
-            if template_conf > 0:
-                self._last_green_raw = self._green_x
-        elif color_ok and color_x is not None:
-            # Color only — template lost but color sees green
             self._green_x = color_x
             self._green_source = "color"
+            self._last_target = color_x
+            self._green_miss = 0
+            self._frames_since_full_bar = 0
             result["has_green"] = True
-            result["green_x"] = self._green_x
-            # green_w already set from _detect_green_color return above
-            self._last_green_raw = self._green_x
+            result["green_x"] = color_x
+            result["green_w"] = color_w or int(self._last_bar_width)
+            self._last_green_raw = color_x
+        elif (template_ok and template_green_x is not None
+              and (self._last_target <= 0
+                   or abs(template_green_x - self._last_target) <= self.GREEN_TPL_MAX_JUMP)):
+            # Color lost — accept template ONLY if it agrees with the last
+            # target (rejects forest false-matches that teleport across the ROI).
+            self._green_x = template_green_x
+            self._green_source = "detected" if template_conf > 0 else "reused"
+            self._last_target = template_green_x
+            result["has_green"] = True
+            result["green_x"] = template_green_x
+            result["green_w"] = result.get("green_w") or int(self._last_bar_width)
+            if template_conf > 0:
+                self._last_green_raw = template_green_x
+        elif self._last_target > 0 and self._green_miss < self.GREEN_MISS_LIMIT:
+            # Nothing reliable this frame — briefly hold the last target so a
+            # one-frame color dropout doesn't release control.
+            self._green_miss += 1
+            self._green_x = self._last_target
+            self._green_source = "reused"
+            result["has_green"] = True
+            result["green_x"] = self._last_target
+            result["green_w"] = result.get("green_w") or int(self._last_bar_width)
         else:
             self._green_x = None
             self._green_source = ""
@@ -633,14 +653,20 @@ class SliderDetector:
         if not contours:
             return (None, False)
 
-        # Cursor is a narrow, tall vertical bar. Pick the best such contour.
+        # Cursor is a narrow, tall vertical bar spanning most of the track
+        # height (template is 24px tall on a 48px ROI ≈ 50%). Stray yellow UI
+        # clutter near the screen edges (e.g. a green/lime button with a yellow
+        # glyph) forms SHORT slivers (h≈10-17px) — require ≥45% height to reject
+        # them while keeping the real cursor (h≈24-26px).
+        min_cursor_h = max(4, int(h * 0.45))
+        max_cursor_w = max(6, int(w * 0.05))
         best = None
         best_score = -1.0
         for cnt in contours:
             rx, ry, rw, rh = cv2.boundingRect(cnt)
-            if rh < max(4, int(h * 0.25)):   # must be reasonably tall
+            if rh < min_cursor_h:            # must be tall (full track height)
                 continue
-            if rw > max(6, int(w * 0.05)):    # must be narrow (vertical bar)
+            if rw < 3 or rw > max_cursor_w:  # narrow vertical bar, not a dot
                 continue
             score = rh * cv2.contourArea(cnt)
             if score > best_score:
@@ -662,14 +688,20 @@ class SliderDetector:
         scale = w / 481.0
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
 
-        # Tight green range — S>=70, V>=70 to reject dim/desaturated background
+        # Saturated-teal range — rejects desaturated forest/grass green.
+        # See GREEN_HSV_LOW/HIGH for the measured rationale.
         gmask = cv2.inRange(
             hsv,
-            np.array([38, 70, 70], dtype=np.uint8),
-            np.array([95, 255, 255], dtype=np.uint8),
+            np.array(self.GREEN_HSV_LOW, dtype=np.uint8),
+            np.array(self.GREEN_HSV_HIGH, dtype=np.uint8),
         )
         green_px = int(cv2.countNonZero(gmask))
         if green_px < 5:
+            return (None, green_px, False, 0)
+
+        # Green-background guard: if the saturated-green mask floods the ROI,
+        # the whole scene is green (forest) — color detection is unreliable.
+        if green_px > self.GREEN_BG_FLOOD_RATIO * (h * w):
             return (None, green_px, False, 0)
 
         # Morphological close: small kernel to fill minor gaps WITHOUT
@@ -741,14 +773,15 @@ class SliderDetector:
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
         h, w = bgr.shape[:2]
 
-        # Green bar: wide HSV range
+        # Green bar: saturated-teal range (same rationale as _detect_green_color
+        # — reject desaturated forest/grass green).
         gmask = cv2.inRange(
             hsv,
-            np.array([30, 30, 40], dtype=np.uint8),
-            np.array([110, 255, 255], dtype=np.uint8),
+            np.array(self.GREEN_HSV_LOW, dtype=np.uint8),
+            np.array(self.GREEN_HSV_HIGH, dtype=np.uint8),
         )
         self._green_px = int(cv2.countNonZero(gmask))
-        if self._green_px >= 5:
+        if self._green_px >= 5 and self._green_px <= self.GREEN_BG_FLOOD_RATIO * (h * w):
             kernel = cv2.getStructuringElement(
                 cv2.MORPH_RECT, (max(2, int(w * 0.015)), max(2, int(h * 0.6)))
             )

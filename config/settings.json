@@ -72,8 +72,10 @@
     "debug": {
         "overlay_enabled": false,
         "screenshot_dir": "./debug_screenshots",
-        "csv_log_enabled": false,
+        "csv_log_enabled": true,
         "_note_csv": "Set true to save per-frame slider detection data to CSV for analysis.",
+        "save_slider_frames": true,
+        "_note_save_frames": "Temporary: saves raw+overlay mid-game ROI frames (capped 30/game) for forest-scene tuning. Set false when done.",
         "log_level": "INFO",
         "log_to_file": true,
         "log_dir": "./logs"
